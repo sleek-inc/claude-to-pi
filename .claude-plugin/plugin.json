@@ -1,10 +1,11 @@
 {
   "name": "pi",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Run Claude Code subagents on the pi coding agent, with any pi provider and model.",
   "author": {
     "name": "Batista Harahap"
   },
+  "license": "MIT",
   "keywords": [
     "pi",
     "subagents",
@@ -34,7 +35,7 @@
     "stallTimeoutSec": {
       "type": "number",
       "title": "Stall timeout (seconds)",
-      "description": "A pi run that gets nothing from the model for this long while waiting on it counts as stalled (a stuck provider, common on OpenRouter): pi is stopped and the run resumes in a fresh pi session. Doubles on each retry.",
+      "description": "A pi run that gets nothing from the model for this long while waiting on it counts as stalled (a stuck provider, common on OpenRouter): pi is stopped and the run resumes in a fresh pi session. Doubles on each retry. The pause pi takes before a retry of its own is not counted, and a compaction gets the idle timeout when that is longer.",
       "default": 90
     },
     "stallRetries": {
