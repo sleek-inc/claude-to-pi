@@ -27,10 +27,17 @@ You are a strict code reviewer…
 ## Install
 
 ```
-/plugin install pi --marketplace tistaharahap/claude-to-pi
+/plugin install pi --marketplace sleek-inc/claude-to-pi
 ```
 
-or from a shell: `claude plugin install pi --marketplace tistaharahap/claude-to-pi`.
+or from a shell: `claude plugin install pi --marketplace sleek-inc/claude-to-pi`.
+
+Installed it from `tistaharahap/claude-to-pi`? The repository moved to `sleek-inc/claude-to-pi`. Your install keeps working and updating, because GitHub forwards the old address, so you don't have to do anything. To follow the new address anyway, do both of these:
+
+1. In `~/.claude/settings.json`, change `repo` in the `claude-to-pi` entry under `extraKnownMarketplaces` to `sleek-inc/claude-to-pi`.
+2. Run `claude plugin marketplace add sleek-inc/claude-to-pi`.
+
+That keeps the plugin and its options. Without the first step, Claude Code refuses the second, and the install command above too, because `claude-to-pi` is already added from another source. Removing the marketplace and installing again also works, but it deletes the plugin's saved options and data.
 
 For development, load it from a checkout: `claude --plugin-dir /path/to/claude-to-pi`.
 
