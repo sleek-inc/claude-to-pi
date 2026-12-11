@@ -7,11 +7,20 @@ import {
   beginAttempt,
   buildArgv,
   classifyEnd,
+  continueHintFor,
   decideBackground,
   failureMessage,
   filterModels,
+  findThread,
   hostExposesBackground,
+  interruptedNotice,
+  isPiAgentId,
   isRetryable,
+  joinQueued,
+  pruneThreads,
+  quietMsOf,
+  silenceLimit,
+  taskNotification,
   isTransientError,
   lastStep,
   retryBudget,
@@ -30,6 +39,7 @@ import {
   planRun,
   takeLines,
 } from '../hooks/pi'
+import type { PiThread } from '../types'
 import { FIXTURE_LINES } from './fixture'
 
 test('model references parse provider, nested ids and thinking', async () => {
@@ -288,7 +298,17 @@ test('a failure message names the model, the time, the last step and stderr', as
   const tally = newTally()
   applyEvent(tally, { type: 'tool_execution_start', toolCallId: 'a', toolName: 'grep', args: { pattern: 'TODO' } })
   expect(lastStep(tally)).toBe('grep TODO (still running)')
-  const stderr = ['Warning: Extension package "x": noise', 'l1', 'l2', 'l3', 'l4', 'l5', 'l6', ''].join('\n')
+  const stderr = [
+    'Warning: Extension package "x": noise',
+    'l1',
+    'l2',
+    'l3',
+    "Warning: No project session found with id 'abc'; creating a new session with that id.",
+    'l4',
+    'l5',
+    'l6',
+    '',
+  ].join('\n')
   expect(stderrTail(stderr)).toEqual(['l2', 'l3', 'l4', 'l5', 'l6'])
   const limits = { idleMs: 180_000, wallMs: 1_800_000, stallMs: 90_000 }
   const base = { agentType: 'pi:explore', model: 'openrouter/deepseek/x', elapsedMs: 200_000, limits, tally, stderr }
@@ -314,7 +334,7 @@ test('a failure message names the model, the time, the last step and stderr', as
   const provider = failureMessage({ ...base, cause: { kind: 'provider', message: '401 Unauthorized' } })
   expect(provider).toContain('provider/model error')
   expect(provider).toContain('401 Unauthorized')
-  expect(provider).toContain('pi auth check')
+  expect(provider).toContain('/pi doctor')
 
   const stall = failureMessage({
     ...base,
@@ -345,4 +365,186 @@ test('the live row is drawn while the run goes, whatever the row says of isRunni
   expect(shouldDrawLiveRow({}, { output: { status: 'completed' } })).toBe(false)
   expect(shouldDrawLiveRow({}, { isExpanded: true })).toBe(false)
   expect(shouldDrawLiveRow(undefined, {})).toBe(false)
+})
+
+// ------------------------------------------------ pi's own retries and compaction
+
+test('pi retrying a request by itself is counted, shown, and its pause is not silence', async () => {
+  const tally = newTally()
+  const retry = { type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 8000, errorMessage: '529 overloaded' }
+  expect(quietMsOf(retry)).toBe(8000)
+  expect(quietMsOf({ type: 'summarization_retry_scheduled', attempt: 1, maxAttempts: 3, delayMs: 2000 })).toBe(2000)
+  expect(quietMsOf({ type: 'turn_start' })).toBe(0)
+  expect(quietMsOf({ type: 'auto_retry_start', delayMs: 'soon' })).toBe(0)
+
+  applyEvent(tally, retry)
+  expect(tally.piRetries).toBe(1)
+  expect(tally.activity).toBe('pi is retrying the request (1/3): 529 overloaded')
+  applyEvent(tally, { type: 'auto_retry_end', success: true, attempt: 2 })
+  expect(tally.activity).toBeUndefined()
+  expect(tally.error).toBeUndefined()
+
+  applyEvent(tally, { type: 'auto_retry_start', attempt: 3, maxAttempts: 3, delayMs: 8000, errorMessage: '529 overloaded' })
+  applyEvent(tally, { type: 'auto_retry_end', success: false, attempt: 3, finalError: '529 overloaded' })
+  expect(tally.error).toBe('529 overloaded')
+  expect(isRetryable({ kind: 'provider', message: tally.error ?? '' })).toBe(true)
+})
+
+test('a compaction is one long silent request: it gets the idle limit, and its cost is counted', async () => {
+  const limits = { idleMs: 180_000, wallMs: 1_800_000, stallMs: 90_000 }
+  const tally = newTally()
+  expect(silenceLimit(tally, 90_000, limits)).toBe(90_000)
+
+  applyEvent(tally, { type: 'compaction_start', reason: 'threshold' })
+  expect(tally.isCompacting).toBe(true)
+  expect(tally.activity).toBe('pi is compacting its context')
+  expect(silenceLimit(tally, 90_000, limits)).toBe(180_000)
+  // A retry's doubled stall limit still wins once it is the longer one.
+  expect(silenceLimit(tally, 360_000, limits)).toBe(360_000)
+  expect(watchdogCheck({ now: 150_000, startedAt: 0, lastEventAt: 0, limits, stallMs: silenceLimit(tally, 90_000, limits) })).toBeUndefined()
+  expect(watchdogCheck({ now: 180_000, startedAt: 0, lastEventAt: 0, limits, stallMs: silenceLimit(tally, 90_000, limits) })).toBe('stall')
+
+  applyEvent(tally, { type: 'summarization_retry_scheduled', attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: 'terminated' })
+  expect(tally.activity).toBe('pi is retrying the compaction (1/3)')
+  applyEvent(tally, { type: 'summarization_retry_finished' })
+  expect(tally.activity).toBe('pi is compacting its context')
+
+  applyEvent(tally, {
+    type: 'compaction_end',
+    reason: 'threshold',
+    result: { summary: 's', usage: { input: 900, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: 0.02 } } },
+    aborted: false,
+    willRetry: false,
+  })
+  expect(tally.isCompacting).toBe(false)
+  expect(tally.activity).toBeUndefined()
+  expect(tally.compactions).toBe(1)
+  expect(tally.input).toBe(900)
+  expect(tally.cost).toBe(0.02)
+
+  // A compaction that failed leaves no result and counts for nothing.
+  applyEvent(tally, { type: 'compaction_start', reason: 'overflow' })
+  applyEvent(tally, { type: 'compaction_end', reason: 'overflow', aborted: false, willRetry: false, errorMessage: 'boom' })
+  expect(tally.compactions).toBe(1)
+
+  // A killed attempt's compaction does not carry into the next one.
+  applyEvent(tally, { type: 'compaction_start', reason: 'threshold' })
+  beginAttempt(tally)
+  expect(tally.isCompacting).toBe(false)
+  expect(tally.activity).toBeUndefined()
+})
+
+// ------------------------------------------------ interrupted runs and follow-ups
+
+test('an interrupted run keeps what the agent wrote, whole, and says how to continue it', async () => {
+  const tally = newTally()
+  applyEvent(tally, {
+    type: 'message_end',
+    message: { role: 'assistant', content: [{ type: 'text', text: 'First finding: the parser is in src/parse.ts.' }], usage: {}, stopReason: 'toolUse' },
+  })
+  applyEvent(tally, { type: 'message_start', message: { role: 'assistant', content: [] } })
+  const long = `Second finding ${'x'.repeat(900)} END`
+  applyEvent(tally, { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: long } })
+  expect(tally.draft).toBe(long)
+
+  const limits = { idleMs: 180_000, wallMs: 1_800_000, stallMs: 90_000 }
+  const esc = failureMessage({
+    cause: { kind: 'user' },
+    agentType: 'pi:agent',
+    model: 'openai/gpt-5.5',
+    elapsedMs: 42_000,
+    limits,
+    tally,
+    stderr: '',
+    continueHint: continueHintFor('pi-0123456789ab'),
+  })
+  expect(esc).toContain('interrupted by the user (Esc) after 42s')
+  expect(esc).toContain('First finding: the parser is in src/parse.ts.')
+  expect(esc).toContain(long)
+  expect(esc).toContain('SendMessage with to: "pi-0123456789ab"')
+  expect(esc).toContain('Its work so far is kept')
+
+  // Other failures still carry one line of the answer so far.
+  const idle = failureMessage({ cause: { kind: 'watchdog', watchdog: 'idle' }, agentType: 'pi:agent', model: 'm', elapsedMs: 1, limits, tally, stderr: '' })
+  expect(idle).toContain('Partial answer so far: First finding')
+  expect(idle).not.toContain(long)
+
+  // A message that completes is the answer so far, and no longer a draft.
+  applyEvent(tally, {
+    type: 'message_end',
+    message: { role: 'assistant', content: [{ type: 'text', text: long }], usage: {}, stopReason: 'toolUse' },
+  })
+  expect(tally.draft).toBe('')
+  expect(tally.finalText).toBe(long)
+
+  const notice = interruptedNotice('Find parsers', esc)
+  expect(notice).toContain('The Agent call "Find parsers" had started before the user interrupted it')
+  expect(notice).toContain(esc)
+})
+
+test('a record says whether its agent can be continued', async () => {
+  const tally = newTally()
+  const base = { agentId: 'pi-1', agentType: 'pi:agent', prompt: 'p', tally, durationMs: 1 }
+  expect(agentRecord(base).canContinueAgent).toBe(false)
+  expect(agentRecord({ ...base, canContinue: true }).canContinueAgent).toBe(true)
+})
+
+const thread = (agentId: string, over: Partial<PiThread> = {}): PiThread => ({
+  agentId,
+  agentType: 'pi:agent',
+  description: 'd',
+  plan: { agentType: 'pi:agent', readOnly: false },
+  sessionDir: `/tmp/claude-pi/sessions/${agentId}`,
+  outputFile: `/tmp/claude-pi/${agentId}.md`,
+  status: 'idle',
+  queue: [],
+  runs: 1,
+  updatedAt: 0,
+  ...over,
+})
+
+test('a message finds its agent by id or by the name the Agent call gave it', async () => {
+  expect(isPiAgentId('pi-ed049564-c67')).toBe(true)
+  expect(isPiAgentId('pi-reviewer')).toBe(false)
+  expect(isPiAgentId('main')).toBe(false)
+
+  const threads = {
+    'pi-aaaaaaaaaaaa': thread('pi-aaaaaaaaaaaa', { name: 'reviewer', updatedAt: 1 }),
+    'pi-bbbbbbbbbbbb': thread('pi-bbbbbbbbbbbb', { name: 'reviewer', updatedAt: 2 }),
+    'pi-cccccccccccc': thread('pi-cccccccccccc'),
+  }
+  expect(findThread(threads, 'pi-aaaaaaaaaaaa')?.agentId).toBe('pi-aaaaaaaaaaaa')
+  expect(findThread(threads, 'reviewer')?.agentId).toBe('pi-bbbbbbbbbbbb')
+  expect(findThread(threads, 'someone-else')).toBeUndefined()
+})
+
+test('only the newest finished agents keep their sessions; a running one always does', async () => {
+  const threads = {
+    old: thread('old', { updatedAt: 1 }),
+    busy: thread('busy', { updatedAt: 0, status: 'running' }),
+    mid: thread('mid', { updatedAt: 2, status: 'failed' }),
+    fresh: thread('fresh', { updatedAt: 3, status: 'interrupted' }),
+  }
+  const { kept, dropped } = pruneThreads(threads, 2)
+  expect(Object.keys(kept).sort()).toEqual(['busy', 'fresh', 'mid'])
+  expect(dropped.map(t => t.agentId)).toEqual(['old'])
+  expect(pruneThreads(threads).dropped).toEqual([])
+})
+
+test('messages that waited become one prompt; a run or a reply ends in a task notification', async () => {
+  expect(joinQueued(['only'])).toBe('only')
+  expect(joinQueued(['a', 'b'])).toBe('Message 1:\na\n\nMessage 2:\nb')
+
+  const base = { agentId: 'pi-1', agentType: 'reviewer', description: 'Review', model: 'openai/gpt-5.5', meta: '3 tool uses', outputFile: '/tmp/o.md' }
+  const done = taskNotification({ ...base, kind: 'run', report: 'All fine.', continueHint: continueHintFor('pi-1') })
+  expect(done).toMatch(/^<task-notification>\nBackground pi subagent pi-1 \(reviewer: "Review"\) completed on openai\/gpt-5.5 \(3 tool uses\)\. Output file: \/tmp\/o\.md\n\nFinal report:\nAll fine\./)
+  expect(done).toContain('SendMessage with to: "pi-1"')
+  expect(done.endsWith('</task-notification>')).toBe(true)
+
+  const reply = taskNotification({ ...base, kind: 'reply', report: 'Line 12.' })
+  expect(reply).toContain('pi subagent pi-1 (reviewer: "Review") answered your message on openai/gpt-5.5')
+  expect(reply).toContain('Reply:\nLine 12.')
+
+  expect(taskNotification({ ...base, kind: 'run', error: 'boom' })).toContain('Background pi subagent pi-1 (reviewer: "Review") failed.')
+  expect(taskNotification({ ...base, kind: 'reply', error: 'boom' })).toContain('failed while answering your message.')
 })

@@ -763,7 +763,9 @@ test(
     const text = (ran.result as { content: { text: string }[] }).content[0]?.text ?? ''
     expect(text).toContain('resumed DONE')
     expect(text).toContain('attempt 1 on openrouter/qwen/qwen3-coder: stalled (no events for 1m 30s')
-    expect(removed).toEqual([['rm', '-rf', dir ?? '']])
+    // The run's sessions stay: the agent can be sent a follow-up.
+    expect(removed.filter(argv => argv[0] === 'rm')).toEqual([])
+    expect((ran.result as { canContinueAgent: boolean }).canContinueAgent).toBe(true)
     await ui.unmount()
   },
 )
@@ -858,8 +860,9 @@ test(
     expect(ran.deny).toContain('attempt 1 on openrouter/qwen/qwen3-coder: stalled')
     expect(ran.deny).toContain('--fork s2')
     expect(ran.deny).toContain('/pi fallback add')
+    expect(ran.deny).toMatch(/SendMessage with to: "pi-[\w-]+" continues it/)
     // The failed run's sessions are kept for the person to resume.
-    expect(removed).toEqual([])
+    expect(removed.filter(argv => argv[0] === 'rm')).toEqual([])
   },
 )
 
@@ -904,7 +907,7 @@ test(
     const bad = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
     expect(pi.spawned.length).toBe(3)
     expect(bad.deny).toContain('401 Unauthorized')
-    expect(bad.deny).toContain('pi auth check')
+    expect(bad.deny).toContain('/pi doctor')
     await clock.settle()
   },
 )
@@ -971,6 +974,437 @@ test(
     expect(files[out]).toContain('## Retries')
   },
 )
+
+// ------------------------------------------------ pi's own pauses
+
+const compaction = (phase: 'start' | 'end') =>
+  JSON.stringify(
+    phase === 'start'
+      ? { type: 'compaction_start', reason: 'threshold' }
+      : { type: 'compaction_end', reason: 'threshold', result: { summary: 's', usage: {} }, aborted: false, willRetry: false },
+  )
+
+/** A pi that starts compacting, stays silent for `silentMs`, then answers. */
+function compactingPi(on: On, clock: Clock, silentMs: number) {
+  const spawned: string[][] = []
+  on('process.spawn', async function* (_, e, next) {
+    const n = spawned.length
+    spawned.push([...e.argv])
+    yield { stream: 'stdout' as const, text: `${sessionHeader(`s${n + 1}`)}\n${userMessage}\n` }
+    if (n > 0) {
+      yield { stream: 'stdout' as const, text: `${finalAnswer('after a fresh start DONE')}\n` }
+      return { value: { code: 0, signal: null } }
+    }
+    yield { stream: 'stdout' as const, text: `${compaction('start')}\n` }
+    await Promise.race([
+      clock.sleep(silentMs),
+      new Promise<void>(resolve => next.signal.addEventListener('abort', () => resolve())),
+    ])
+    if (next.signal.aborted) return { value: { code: null, signal: 'SIGTERM' } }
+    yield { stream: 'stdout' as const, text: `${compaction('end')}\n${finalAnswer('compacted DONE')}\n` }
+    return { value: { code: 0, signal: null } }
+  })
+  return spawned
+}
+
+test(
+  'a compaction that outlasts the stall limit is waited out, and the live row says what pi is doing',
+  { timeoutMs: 60_000 },
+  async ($, on) => {
+    const clock = engine(on)
+    mock.store(on)
+    const spawned = compactingPi(on, clock, 150_000)
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const call = $.tool.call({
+      tool: 'Agent',
+      description: 'Review toolu_c',
+      prompt: 'review the repo',
+      subagent_type: 'pi:explore',
+      tool_use_id: 'toolu_c',
+    } as never)
+    await clock.settle()
+    const ui = await mountRow($, 'toolu_c')
+    // Past the 90 s stall limit: a model turn this silent would have been dropped.
+    await clock.advance(120_000)
+    expect(JSON.stringify(await ui.drawn())).toContain('pi is compacting its context')
+    await ui.unmount()
+    await clock.advance(31_000)
+    const ran = await call
+    expect(spawned.length).toBe(1)
+    expect((ran.result as { content: { text: string }[] }).content[0]?.text).toBe('compacted DONE')
+  },
+)
+
+test(
+  'a compaction silent past the idle limit is a stall like any other: the run resumes in a fresh session',
+  { timeoutMs: 60_000 },
+  async ($, on) => {
+    const clock = engine(on)
+    mock.store(on)
+    const spawned = compactingPi(on, clock, 600_000)
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const call = $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+    await clock.settle()
+    await clock.advance(181_000)
+    await clock.settle()
+    const ran = await call
+    expect(spawned.length).toBe(2)
+    expect(argAfter(spawned[1], '--fork')).toBe('s1')
+    const text = (ran.result as { content: { text: string }[] }).content[0]?.text ?? ''
+    expect(text).toContain('after a fresh start DONE')
+    expect(text).toContain('stalled (no events for 3m 0s')
+  },
+)
+
+test(
+  'the pause pi announces before a retry of its own is not a stall',
+  { timeoutMs: 60_000 },
+  async ($, on) => {
+    const clock = engine(on)
+    mock.store(on)
+    const spawned: string[][] = []
+    on('process.spawn', async function* (_, e) {
+      spawned.push([...e.argv])
+      const retry = { type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 60_000, errorMessage: '529 overloaded' }
+      yield { stream: 'stdout' as const, text: `${sessionHeader('s1')}\n${userMessage}\n${JSON.stringify(retry)}\n` }
+      // A minute's announced pause, then a minute of waiting on the model: 120 s of silence in all.
+      await clock.sleep(120_000)
+      yield {
+        stream: 'stdout' as const,
+        text: `${JSON.stringify({ type: 'auto_retry_end', success: true, attempt: 2 })}\n${finalAnswer('after the retry DONE')}\n`,
+      }
+      return { value: { code: 0, signal: null } }
+    })
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const call = $.tool.call({
+      tool: 'Agent',
+      description: 'Review toolu_q',
+      prompt: 'review the repo',
+      subagent_type: 'pi:explore',
+      tool_use_id: 'toolu_q',
+    } as never)
+    await clock.settle()
+    const ui = await mountRow($, 'toolu_q')
+    await clock.advance(30_000)
+    expect(JSON.stringify(await ui.drawn())).toContain('pi is retrying the request (1/3): 529 overloaded')
+    await ui.unmount()
+    await clock.advance(91_000)
+    const ran = await call
+    expect(spawned.length).toBe(1)
+    expect((ran.result as { content: { text: string }[] }).content[0]?.text).toBe('after the retry DONE')
+  },
+)
+
+// ------------------------------------------------ follow-ups and interrupted runs
+
+/** What a test needs to see of a run that reports back: files, toasts, notifications, removed folders. */
+function backgroundHooks(on: On) {
+  mock.env(on, { TMPDIR: '/tmp/' })
+  const files: Record<string, string> = {}
+  on('fs.write', (_, e) => {
+    files[e.path] = e.text
+    return { value: undefined }
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  const removed: string[][] = []
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'rm') removed.push([...e.argv])
+    return { value: { exitCode: 0, stdout: e.argv.includes('--version') ? '1.8.0\n' : '', stderr: '' } } as never
+  })
+  const notices: string[] = []
+  /** What the person typed, with the context a hook attached for the model. */
+  const typed: { text: string; context?: readonly string[] }[] = []
+  const waiting: { n: number; done: () => void }[] = []
+  on('prompt.submit', (_, e) => {
+    if (e.text.startsWith('<task-notification>')) notices.push(e.text)
+    else typed.push({ text: e.text, ...(e.context !== undefined ? { context: e.context } : {}) })
+    for (const w of waiting) if (notices.length >= w.n) w.done()
+    return { text: e.text }
+  })
+  /** Resolves once `n` notifications have been submitted. */
+  const noticed = (n: number) =>
+    new Promise<void>(done => {
+      if (notices.length >= n) done()
+      else waiting.push({ n, done })
+    })
+  return { files, removed, notices, typed, noticed }
+}
+
+test('a finished pi agent is continued by a SendMessage to its id, in the same pi session', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  const bg = backgroundHooks(on)
+  const argvs = fakePi(on)
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'List src', prompt: 'list src', subagent_type: 'pi:explore' })
+  const record = ran.result as { agentId: string; canContinueAgent: boolean }
+  expect(record.canContinueAgent).toBe(true)
+  expect(record.agentId).toMatch(/^pi-[0-9a-f-]{12}$/)
+  // The finished run's session stays for the follow-up.
+  expect(bg.removed).toEqual([])
+
+  const sent = await $.session.send({ to: record.agentId, text: 'Which of the two is larger?', origin: { kind: 'model' } })
+  expect(sent).toEqual({ isDelivered: true })
+  await bg.noticed(1)
+
+  expect(argvs.length).toBe(2)
+  const [first, second] = argvs
+  expect(argOf(second ?? [], '--session-dir')).toBe(argOf(first ?? [], '--session-dir'))
+  // The fixture's session id: pi opens that session and carries on in it.
+  expect(argOf(second ?? [], '--session-id')).toBe('x')
+  expect(second).not.toContain('--fork')
+  expect(second?.at(-1)).toBe('Which of the two is larger?')
+  // The follow-up runs under the plan of the first run.
+  expect(argOf(second ?? [], '--tools')).toBe('read,grep,find,ls')
+
+  expect(bg.notices[0]).toContain(`pi subagent ${record.agentId} (pi:explore: "List src") answered your message on openai/gpt-4.1-mini`)
+  expect(bg.notices[0]).toContain('Reply:\nFound 2 files. DONE')
+  expect(bg.notices[0]).toContain(`SendMessage with to: "${record.agentId}"`)
+  expect(bg.files[`/tmp/claude-pi/${record.agentId}.md`]).toContain('## Reply')
+
+  // And again: the agent stays reachable after a follow-up.
+  await $.session.send({ to: record.agentId, text: 'And the smaller?', origin: { kind: 'model' } })
+  await bg.noticed(2)
+  expect(argvs.length).toBe(3)
+  expect(argvs[2]?.at(-1)).toBe('And the smaller?')
+})
+
+test('a message to a running pi agent waits, and is delivered when its run ends', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  const bg = backgroundHooks(on)
+  const spawned: string[][] = []
+  let release = () => {}
+  const gate = new Promise<void>(r => (release = r))
+  on('process.spawn', async function* (_, e) {
+    spawned.push([...e.argv])
+    if (spawned.length === 1) await gate
+    yield { stream: 'stdout' as const, text: FIXTURE_LINES.join('\n') + '\n' }
+    return { value: { code: 0, signal: null } }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({
+    tool: 'Agent',
+    description: 'List src',
+    prompt: 'list src',
+    subagent_type: 'pi:agent',
+    name: 'lister',
+    run_in_background: true,
+  } as never)
+  const launched = ran.result as { agentId: string; canContinueAgent: boolean }
+  expect(launched.canContinueAgent).toBe(true)
+
+  // By id and by the name the Agent call gave it: both wait on the run.
+  expect(await $.session.send({ to: launched.agentId, text: 'Also count the lines.', origin: { kind: 'model' } })).toEqual({ isDelivered: true })
+  expect(await $.session.send({ to: 'lister', text: 'And skip tests.', origin: { kind: 'model' } })).toEqual({ isDelivered: true })
+  expect(spawned.length).toBe(1)
+
+  release()
+  await bg.noticed(2)
+  expect(spawned.length).toBe(2)
+  expect(argOf(spawned[1] ?? [], '--session-id')).toBe('x')
+  expect(spawned[1]?.at(-1)).toBe('Message 1:\nAlso count the lines.\n\nMessage 2:\nAnd skip tests.')
+  expect(bg.notices[0]).toContain(`Background pi subagent ${launched.agentId}`)
+  expect(bg.notices[1]).toContain('answered your message')
+})
+
+test('a message to a pi agent that is gone is refused; other recipients are the engine’s', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  const delivered: string[] = []
+  on('session.send', (_, e) => {
+    delivered.push(e.to)
+    return { isDelivered: true as const }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const gone = await $.session.send({ to: 'pi-0123456789ab', text: 'hello?', origin: { kind: 'model' } })
+  expect(gone.isDelivered).toBe(false)
+  expect(gone.reason).toContain('No pi agent pi-0123456789ab can be continued')
+  expect(delivered).toEqual([])
+
+  const other = await $.session.send({ to: 'researcher', text: 'hello', origin: { kind: 'model' } })
+  expect(other).toEqual({ isDelivered: true })
+  expect(delivered).toEqual(['researcher'])
+})
+
+test('the session’s end removes the pi sessions of agents that finished', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  const bg = backgroundHooks(on)
+  fakePi(on)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'List src', prompt: 'list src', subagent_type: 'pi:explore' })
+  const { agentId } = ran.result as { agentId: string }
+  expect(bg.removed).toEqual([])
+
+  await $.session.end({ reason: 'other', sessionId: 's', resume: {} } as never)
+  expect(bg.removed).toEqual([['rm', '-rf', '--', `/tmp/claude-pi/sessions/${agentId}`]])
+})
+
+/** The plugin's state, kept in memory where a test can put a value. */
+function fakeState(on: On) {
+  const mem = new Map<string, { value: unknown; version: number }>()
+  on('state.get', (_, e) => ({ value: mem.get(`${e.plugin}/${e.key}`) ?? { value: undefined, version: 0 } }) as never)
+  on('state.set', (_, e) => {
+    const key = `${e.plugin}/${e.key}`
+    const version = (mem.get(key)?.version ?? 0) + 1
+    mem.set(key, { value: e.value, version })
+    return { value: { isSet: true, version } } as never
+  })
+  return mem
+}
+
+test('what an interrupted run had done reaches the model with the next prompt, and the run can be continued', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  const bg = backgroundHooks(on)
+  const argvs = fakePi(on)
+  const state = fakeState(on)
+  // The test kit cannot press Esc, so the agent is put as an interrupted run leaves it.
+  const agentId = 'pi-0123456789ab'
+  state.set('pi/threads', {
+    version: 1,
+    value: {
+      shape: 'threads-1',
+      value: {
+        [agentId]: {
+          agentId,
+          agentType: 'pi:agent',
+          description: 'Migrate the config',
+          plan: { agentType: 'pi:agent', readOnly: false, mcp: true },
+          sessionDir: `/tmp/claude-pi/sessions/${agentId}`,
+          sessionId: 'sess-esc',
+          outputFile: `/tmp/claude-pi/${agentId}.md`,
+          status: 'interrupted',
+          untold: 'The Agent call "Migrate the config" had started before the user interrupted it.',
+          queue: [],
+          runs: 1,
+          updatedAt: 1,
+        },
+      },
+    },
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'what happened?', wait: false, origin: { kind: 'composer' } })
+  await $.prompt.submit({ text: 'and now?', wait: false, origin: { kind: 'composer' } })
+  const { typed } = bg
+  expect(typed[0]?.context).toEqual(['The Agent call "Migrate the config" had started before the user interrupted it.'])
+  // Told once.
+  expect(typed[1]?.context).toBeUndefined()
+
+  const sent = await $.session.send({ to: agentId, text: 'Carry on.', origin: { kind: 'model' } })
+  expect(sent).toEqual({ isDelivered: true })
+  await bg.noticed(1)
+  expect(argOf(argvs[0] ?? [], '--session-id')).toBe('sess-esc')
+  expect(argOf(argvs[0] ?? [], '--session-dir')).toBe(`/tmp/claude-pi/sessions/${agentId}`)
+  expect(argvs[0]?.at(-1)).toBe('Carry on.')
+})
+
+// ------------------------------------------------------------------ doctor
+
+/** A pi for the doctor: its version, its model list, and which providers are signed in. */
+function doctorPi(on: On, opts: { version?: string; ready: string[] }) {
+  on('process.run', (_, e) => {
+    const argv = [...e.argv]
+    if (argv.includes('--version')) {
+      if (opts.version === undefined) return { value: { exitCode: 127, stdout: '', stderr: 'sh: pi: command not found\n' } } as never
+      return { value: { exitCode: 0, stdout: `${opts.version}\n`, stderr: '' } } as never
+    }
+    if (argv.includes('--list-models')) {
+      return {
+        value: {
+          exitCode: 0,
+          stdout: [
+            'provider    model             context  max-out  thinking  images',
+            'openrouter  qwen/qwen3-coder  256K     64K      yes       no',
+          ].join('\n'),
+          stderr: '',
+        },
+      } as never
+    }
+    if (argv[1] === 'auth') {
+      const provider = argv[argv.indexOf('--provider') + 1] ?? ''
+      const isReady = opts.ready.includes(provider)
+      return {
+        value: {
+          exitCode: isReady ? 0 : 1,
+          stdout: JSON.stringify(isReady ? { status: 'ready', provider } : { status: 'not_ready', provider, reason: 'credentials_not_configured' }),
+          stderr: '',
+        },
+      } as never
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+}
+
+test('/pi doctor checks pi, its version, and the sign-in and id of every model set', async ($, on) => {
+  engine(on)
+  mock.store(on, {
+    settings: {
+      defaultModel: { provider: 'openai', model: 'gpt-5.5' },
+      tiers: { haiku: { provider: 'openrouter', model: 'qwen/qwen3-coder' } },
+      profiles: [],
+      fallbacks: [{ provider: 'openrouter', model: 'nosuch/model' }],
+    },
+  })
+  fakeFs(on, {
+    '/proj/.claude/agents/reviewer.md': ['---', 'name: reviewer', 'description: Reviews diffs.', 'model: pi:openai/gpt-5.5', '---', 'Review.'].join('\n'),
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  on('tool.list', () => ({ value: [{ name: 'Agent', mcp: false, description: '' }, { name: 'SendMessage', mcp: false, description: '' }] }))
+  doctorPi(on, { version: '1.8.0', ready: ['openrouter'] })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.command.run({
+    command: 'pi',
+    args: 'doctor',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: true, columns: 120 },
+  })
+  const text = ran.text ?? ''
+  expect(text).toContain('  ✓ pi 1.8.0')
+  expect(text).toContain('  ✗ openai/gpt-5.5 (default, agent reviewer): provider openai is not signed in (credentials_not_configured)')
+  expect(text).toContain('      → pi auth login openai')
+  expect(text).toContain('  ✓ openrouter/qwen/qwen3-coder (tier haiku)')
+  expect(text).toContain('  ✗ openrouter/nosuch/model (fallback): openrouter is signed in, but pi does not list this model')
+  expect(text).toContain('  ✓ SendMessage is here')
+  expect(text).toContain('2 problems to look at.')
+})
+
+test('a pi that does not run is said as the session starts, and by /pi doctor', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  let toasted = (_: string) => {}
+  const toast = new Promise<string>(r => (toasted = r))
+  on('ui.toast', (_, e) => {
+    toasted(e.text)
+    return { value: undefined }
+  })
+  on('tool.list', () => ({ value: [] }))
+  doctorPi(on, { ready: [] })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await toast).toBe('pi plugin: pi did not run: sh: pi: command not found. Run /pi doctor.')
+
+  const ran = await $.command.run({
+    command: 'pi',
+    args: 'doctor',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: true, columns: 120 },
+  })
+  expect(ran.text).toContain('  ✗ pi did not run: sh: pi: command not found')
+  expect(ran.text).toContain('Install pi and put it on PATH')
+  expect(ran.text).not.toContain('Models')
+})
 
 // ------------------------------------------------------------ agent files
 
