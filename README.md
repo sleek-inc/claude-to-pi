@@ -54,7 +54,7 @@ A pi agent doesn't end with its report. Its pi session is kept, so Claude can se
 
 > Ask that pi agent which of those call sites are covered by tests.
 
-- The Agent result carries the agent's id (`agentId: pi-…`). `SendMessage` with `to` set to that id, or to the `name` the Agent call gave the agent, continues the same pi conversation: same model, tools and instructions, with everything the agent already read and did.
+- The Agent result carries the agent's id (`agentId: pi-…`). `SendMessage` with `to` set to that id (or to the `name` the Agent call gave the agent, in sessions whose Agent tool takes one) continues the same pi conversation: same model, tools and instructions, with everything the agent already read and did.
 - A follow-up runs in the background. The `SendMessage` call returns at once, and the agent's answer arrives as a task notification.
 - A message to an agent that is still running waits and is delivered when that run ends. Several waiting messages are delivered together.
 - A run that failed with work done, or that you interrupted, can be continued the same way ("carry on").

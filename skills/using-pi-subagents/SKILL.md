@@ -49,7 +49,7 @@ If `/pi status` already maps what the user asked for, dispatch straight away. Ea
 
 A pi agent keeps its pi session after its run ends, whether it answered, failed with work done, or was interrupted. The Agent result says so (`agentId: pi-… (use SendMessage with to: 'pi-…' …)`), and so do a background run's notification and a failure's message.
 
-- `SendMessage` with `to` set to that `agentId` (or to the `name` you gave the Agent call) continues the same conversation: the agent still has everything it read and did, under the same model, tools and instructions. Send only what is new.
+- `SendMessage` with `to` set to that `agentId` (or to the `name` you gave the Agent call, if your Agent tool has that parameter) continues the same conversation: the agent still has everything it read and did, under the same model, tools and instructions. Send only what is new.
 - The follow-up always runs in the background. The tool result only says the message was delivered; the agent's answer arrives later as a task notification. Don't poll for it.
 - A message to an agent that is still running waits, and is delivered when that run ends (several waiting messages go together).
 - Use it to ask about a report, to have the agent fix what it just wrote, or to continue a run that failed or was interrupted. Start a new Agent call for unrelated work: an old conversation costs tokens on every turn.
