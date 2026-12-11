@@ -5,6 +5,7 @@ import {
   agentRecord,
   applyEvent,
   beginAttempt,
+  blockedSummary,
   buildArgv,
   changeSummary,
   classifyEnd,
@@ -147,6 +148,8 @@ test('plugin options default to auto background, 90 s stall, 180 s idle, 2 retri
     background: 'auto',
     limits: { idleMs: 180_000, wallMs: 1_800_000, stallMs: 90_000 },
     retries: 2,
+    applyDeny: true,
+    shareMcp: true,
   })
   const o = readOptions({
     piPath: '/bin/pi',
@@ -156,6 +159,8 @@ test('plugin options default to auto background, 90 s stall, 180 s idle, 2 retri
     maxRunMinutes: '5',
     stallTimeoutSec: '45',
     stallRetries: 0,
+    denyRules: false,
+    shareMcpServers: false,
   })
   expect(o).toEqual({
     piPath: '/bin/pi',
@@ -163,6 +168,8 @@ test('plugin options default to auto background, 90 s stall, 180 s idle, 2 retri
     background: 'never',
     limits: { idleMs: 30_000, wallMs: 300_000, stallMs: 45_000 },
     retries: 0,
+    applyDeny: false,
+    shareMcp: false,
   })
   expect(readOptions({ background: 'sometimes', idleTimeoutSec: -1, maxRunMinutes: 'x' }).background).toBe('auto')
   expect(readOptions({ idleTimeoutSec: 0 }).limits.idleMs).toBe(180_000)
@@ -280,6 +287,12 @@ test('argv keeps a session to resume: a named one first, then a fork', async () 
   const retry = buildArgv({ piPath: 'pi', plan, prompt: 'p', isolate: true, session: { dir: '/t/s', fork: 'abc' } })
   expect(retry[retry.indexOf('--fork') + 1]).toBe('abc')
   expect(retry).not.toContain('--session-id')
+
+  // The plugin's own pi extension rides along, whatever isolation leaves out.
+  const bridged = buildArgv({ piPath: 'pi', plan, prompt: 'p', isolate: true, extensions: ['/plugin/pi/bridge.ts'] })
+  expect(bridged).toContain('--no-extensions')
+  expect(bridged[bridged.lastIndexOf('-e') + 1]).toBe('/plugin/pi/bridge.ts')
+  expect(first).not.toContain('/plugin/pi/bridge.ts')
 })
 
 test('a run end is told apart: watchdog, Esc, spawn, provider, bad exit', async () => {
@@ -704,4 +717,41 @@ test('the cost cap is an option, off by default; a capped or stopped run says so
   expect(stopped).toContain('was stopped by the user (/pi runs stop) after 1m 0s')
   expect(stopped).toContain('What the agent had written so far:\nHalfway there.')
   expect(stopped).toContain('Its work so far is kept')
+})
+
+// ------------------------------------------------ Claude Code's rules inside pi
+
+test('calls a deny rule blocked inside pi are counted by rule, and the report says so', async () => {
+  const tally = newTally()
+  expect(blockedSummary(tally)).toBeUndefined()
+  const blocked = (id: string, rule: string) => ({
+    type: 'tool_execution_end',
+    toolCallId: id,
+    toolName: 'bash',
+    result: {
+      content: [{ type: 'text', text: `Blocked by the Claude Code deny rule ${rule}: the user's permission settings forbid this call. Do not try to get the same result another way.` }],
+    },
+    isError: true,
+  })
+  applyEvent(tally, blocked('a', 'Bash(rm:*)'))
+  applyEvent(tally, blocked('b', 'Bash(rm:*)'))
+  applyEvent(tally, blocked('c', 'Read(./.env)'))
+  // An ordinary failure is not a blocked call.
+  applyEvent(tally, { type: 'tool_execution_end', toolCallId: 'd', toolName: 'bash', result: { content: [{ type: 'text', text: 'exit 1' }] }, isError: true })
+  expect(tally.blocked).toEqual({ 'Bash(rm:*)': 2, 'Read(./.env)': 1 })
+  expect(blockedSummary(tally)).toBe(
+    "[pi bridge: 3 tool calls were blocked inside pi by the user's Claude Code deny rules: Bash(rm:*) (2 times), Read(./.env). This is the user's setting, not a fault: do not work around it.]",
+  )
+
+  const refused = failureMessage({
+    cause: { kind: 'refused', message: 'The deny rules could not be read.' },
+    agentType: 'pi:agent',
+    model: 'm',
+    elapsedMs: 0,
+    limits: { idleMs: 1, wallMs: 1, stallMs: 1 },
+    tally: newTally(),
+    stderr: '',
+  })
+  expect(refused.split('\n')[0]).toBe('The pi subagent pi:agent on m was not started. The deny rules could not be read.')
+  expect(isRetryable({ kind: 'refused', message: 'x' })).toBe(false)
 })

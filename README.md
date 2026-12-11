@@ -108,6 +108,39 @@ Spent this session, by model:
 - **Spend** is what pi reports for each request, summed by model for this session and over all sessions. A provider that reports no cost shows `$0`.
 - **A cost cap.** Set the `maxRunCostUsd` option and a run is stopped before the model turn it has no money left for. pi reports cost when a turn ends, so a run ends within one turn of the cap, and a turn that spends the last of it still returns its answer. A follow-up to the agent is a new run with a cap of its own.
 
+## Claude Code's rules and servers inside pi
+
+pi runs its own tools, so Claude Code's permission system doesn't see what a pi agent does. The plugin closes part of that gap with a small pi extension it ships (`pi/bridge.ts`) and loads into the pi runs it starts. It brings two things across.
+
+**Your deny rules.** The `permissions.deny` rules of your Claude Code settings (user, project, local and managed, merged) are applied to pi's tool calls. A call that breaks one is blocked before it runs, the model inside pi is told which rule it broke, and the report counts blocked calls by rule.
+
+| Rule | Applies to pi's |
+| --- | --- |
+| `Bash(cmd *)`, `Bash(cmd:*)`, `Bash(exact command)`, `Bash` | `bash`, on each part of a compound command (`a && b`, pipes, `$(…)`, loop and condition bodies) |
+| `Read(path)`, `Read` | `read`, and `grep`, `find` and `ls` by the folder they search |
+| `Edit(path)`, `Write(path)`, `Edit`, `Write` | `edit` and `write` |
+| `Grep`, `Glob`, `LS` | `grep`, `find` and `ls` |
+| `mcp__server`, `mcp__server__*`, `mcp__server__tool` | pi's MCP tools of that server |
+
+Paths are anchored as in Claude Code: `./x` and `x` at the folder pi runs in, `/x` at the project, `~/x` at your home, `//x` at the file system's root, with `*` inside one folder and `**` across folders.
+
+**Claude Code's MCP servers.** A pi run gets the servers Claude Code has for the project, for that run only:
+
+- the project's `.mcp.json` servers **that you approved in Claude Code** (`enabledMcpjsonServers` or `enableAllProjectMcpServers`, and not turned off), since that file comes with the repository;
+- the servers you added yourself, for the project or for every project (`claude mcp add`, kept in `~/.claude.json`).
+
+Entries are handed to pi as they are, so `${VAR}` in `env` and `headers` is filled in by pi from the environment. An agent file's `mcpServers` list narrows the run to the servers it names. A server of the same name in pi's own `mcp.json` wins.
+
+`/pi doctor` lists the rules and the servers that reach pi runs, and the servers that don't with the reason. The options `denyRules` and `shareMcpServers` turn either part off.
+
+What this does not do:
+
+- **It is not a sandbox.** Like Claude Code's own rules, a `Read` or `Edit` rule covers the file tools, not what a `bash` command reads or writes, and a `Bash` rule matches the command as written. A search of a folder can return lines from a denied file inside it.
+- **`ask` and `allow` rules, permission modes and prompts don't apply.** Nobody can be asked from inside a pi run. Only `deny` is enforced.
+- **Rules for tools pi doesn't have** (`WebFetch`, `WebSearch`) change nothing.
+- **OAuth servers** need a sign-in, which a pi run can't ask for, and Claude Code's own sign-in isn't shared with pi. Such a server stays disconnected in a run unless pi holds a sign-in for it: add it to pi itself (`pi mcp add`, then `pi mcp login`). The older SSE transport isn't supported by pi.
+- If the settings can't be read, a run is refused instead of started without your rules.
+
 ## Agent files on pi
 
 Claude Code reads agent files from `.claude/agents/` in the project (and its parent folders) and from `~/.claude/agents/`. Set an agent's `model` to `pi:` followed by a pi model reference and it runs on pi. Claude Code lists it under its own name with its own description, and Claude calls it like any other agent: `Agent({ subagent_type: "reviewer", … })`. Everything else about the file works the way Claude Code reads it, as far as pi can do it:
@@ -124,10 +157,11 @@ Claude Code reads agent files from `.claude/agents/` in the project (and its par
 | `background: true` | The run goes to the background, as if the call set `run_in_background: true` (the plugin's `background: "never"` still keeps it in the foreground). |
 | `maxTurns` | The run stops before turn `maxTurns + 1` and returns what it has, marked as possibly partial. |
 | `isolation: worktree` | The agent always runs in a git worktree of its own (see [Isolated runs](#isolated-runs)). `isolation: remote` is refused. |
-| `mcpServers`, `hooks`, `permissionMode`, `memory` | Not applied. The report ends with a note that says so. |
+| `mcpServers` | A list of server names: the run gets those, of the MCP servers Claude Code has configured for the project, instead of all of them. A name that isn't configured, or a project server you haven't approved, is left out and the report says so. A server written out in the file itself is not run. |
+| `hooks`, `permissionMode`, `memory` | Not applied. The report ends with a note that says so. |
 | `color`, `initialPrompt`, `autoCompactWindow` | Ignored. |
 
-**MCP servers.** A pi agent uses the MCP servers configured in pi itself, not Claude Code's. Add the servers your agents need to pi with `pi mcp add <name> …` (`pi mcp list` shows them). Which of them an agent can call follows Claude Code's rule for `tools`: without a `tools` list the agent gets all of them; with one, only the MCP tools it names (and none, with pi's MCP turned off, when it names none). `pi:agent` gets them all; `pi:explore` none.
+**MCP servers.** A pi agent has the MCP servers configured in pi itself (`pi mcp add <name> …`, `pi mcp list`) and, for the run, the ones Claude Code has for the project (see [Claude Code's rules and servers inside pi](#claude-codes-rules-and-servers-inside-pi)). An agent file's `mcpServers` picks among Claude Code's. Which tools an agent can call follows Claude Code's rule for `tools`: without a `tools` list the agent gets all of them; with one, only the MCP tools it names (and none, with pi's MCP turned off, when it names none). `pi:agent` gets them all; `pi:explore` none.
 
 **Trust.** Claude Code only runs in a folder you trusted (under `claude -p`, trust is implied), so pi runs with `--approve` and trusts the project's own `.pi/` files too.
 
@@ -150,6 +184,8 @@ Set these in the plugin's settings (`claude plugin configure pi`):
 | `stallRetries` | `2` | How many times a stalled run (or one that hit a transient provider error: timeout, dropped stream, 429, 5xx) is resumed before it fails. Each `/pi fallback` model gets one retry of its own. `0` turns retrying off. |
 | `idleTimeoutSec` | `180` | Kill a run whose pi tool (a long build, a test suite) prints nothing for this many seconds. |
 | `maxRunMinutes` | `30` | Kill a run that is still going after this many minutes, retries included. |
+| `denyRules` | `true` | Apply the deny rules of your Claude Code permission settings inside pi runs. |
+| `shareMcpServers` | `true` | Give pi runs the MCP servers Claude Code has for the project. Off: pi's own servers only, plus the ones an agent file names. |
 | `maxRunCostUsd` | `0` | Stop a run once it has spent this many US dollars, as pi reports the cost. `0`: no cap. See [Runs, cost and stopping](#runs-cost-and-stopping). |
 
 **The `background` trade-off.** A foreground run hands its report straight back in the same turn, but it blocks that turn until pi finishes, and several parallel foreground runs block it until the slowest one ends. A background run frees the turn right away, but the report arrives later as a task notification, so Claude has to wait for it or carry on without it. In sessions where the Agent tool has no `run_in_background` parameter (some background jobs, or background tasks disabled), Claude can't ask for a background run. `auto` then assumes the run may be long and backgrounds it rather than silently blocking. The plugin reads this from the Agent tool's description, the only part of its schema a plugin can see. Use `never` if you'd rather keep results inline and watch the live rows, or `always` if every pi run should be a background task.
@@ -220,7 +256,7 @@ To make stalls rarer in the first place, tell OpenRouter how to pick upstream pr
 
 ## How it works
 
-The plugin is a Claude Code hooks module (`hooks/register.tsx`). The pure logic (argv, the event stream, the background decision, watchdogs, error messages, which agent a message means) lives in `hooks/pi.ts`, the checks behind `/pi doctor` in `hooks/doctor.ts`, and the runs list and spend totals in `hooks/runs.ts`.
+The plugin is a Claude Code hooks module (`hooks/register.tsx`). The pure logic (argv, the event stream, the background decision, watchdogs, error messages, which agent a message means) lives in `hooks/pi.ts`, the checks behind `/pi doctor` in `hooks/doctor.ts`, the runs list and spend totals in `hooks/runs.ts`, and which MCP servers a run gets in `hooks/mcp.ts`. `pi/` holds what runs inside pi: the extension (`pi/bridge.ts`) and the rule matching it shares with the plugin (`pi/rules.ts`).
 
 1. **Agent types.** `$.agent.register` declares `pi:agent` and `pi:explore`, so they appear in Claude's agent listing like built-in agent types. Agent files are Claude Code's own: it lists them itself.
 2. **Dispatch.** A `tool.call` hook on `Agent` handles every `pi:*` call and every call whose agent file has a `pi:` model. It finds that file the way Claude Code does (the project's folders closest first, then `~/.claude/agents/`, with `agent.offer` telling it which scope the listed agent came from), maps its fields onto pi's flags, and decides foreground or background (the `background` option). It then runs `pi --print --mode json --session-dir <temp> …` through `$.process.spawn` and folds pi's JSON event stream into a run tally (tool calls, tokens, cost, the final message). An `agent.spawn` hook refuses pi agents started any other way.
@@ -231,13 +267,14 @@ The plugin is a Claude Code hooks module (`hooks/register.tsx`). The pure logic 
 7. **Esc** interrupts a foreground run and kills the pi process. The run's session is kept, and a `prompt.submit` hook attaches what the agent had done to your next prompt as context for Claude.
 8. **Worktrees.** For an isolated run the plugin asks the engine for a worktree (`$.vcs.isolate`), starts pi in it, reads what it holds when the run ends (`$.vcs.status`), and hands a clean one back (`$.vcs.release`).
 9. **Stops and the cost cap.** Each run carries an abort signal that `/pi runs stop` fires. The cost cap is checked as each model turn starts, from the costs pi has reported.
-10. **Follow-ups.** A `session.send` hook answers a `SendMessage` addressed to a pi agent. It runs `pi --session-id <the agent's session>` with the message as the prompt, in the background, and reports back with a `<task-notification>`. Messages to anyone else pass through untouched.
+10. **Rules and servers.** Before a run the plugin reads Claude Code's merged settings (`$.settings.read`), the project's `.mcp.json` and `~/.claude.json`, and hands pi a config for that run in the `PI_CLAUDE_BRIDGE` environment variable. Its extension (`-e <plugin>/pi/bridge.ts`, which loads with `--no-extensions` too) registers the servers with `pi.registerMcpServer` and blocks denied calls from pi's `tool_call` event. A blocked call shows in pi's event stream, which is how the report counts them.
+11. **Follow-ups.** A `session.send` hook answers a `SendMessage` addressed to a pi agent. It runs `pi --session-id <the agent's session>` with the message as the prompt, in the background, and reports back with a `<task-notification>`. Messages to anyone else pass through untouched.
 
 By default pi runs isolated (`--no-extensions --no-skills --no-prompt-templates --no-themes`) so packages you use in interactive pi don't hijack subagent runs. pi's built-in MCP support is loaded back by name (`-e builtin:mcp -e builtin:codemode -e builtin:tool-search`) for runs that may use MCP, and turned off with `--no-mcp` for the rest. pi still reads `AGENTS.md`/`CLAUDE.md` unless the agent file sets `omitClaudeMd`. Turn isolation off with the `isolate` option.
 
 ## Caveats
 
-- pi runs its own tools, so **Claude Code's permission prompts don't apply inside a pi subagent**, and an agent file's `permissionMode` and `hooks` are not applied. Use `pi:explore`, or an agent file whose `tools` are read-only (`Read, Grep, Glob`), when you want a run that can't change anything. This matters more for background runs, which nobody watches, and for agent files that come with a repository you cloned.
+- pi runs its own tools, so **Claude Code's permission prompts don't apply inside a pi subagent**, and an agent file's `permissionMode` and `hooks` are not applied. Your `deny` rules are applied (see [Claude Code's rules and servers inside pi](#claude-codes-rules-and-servers-inside-pi)), but `ask` and `allow` rules are not, and none of it is a sandbox. Use `pi:explore`, or an agent file whose `tools` are read-only (`Read, Grep, Glob`), when you want a run that can't change anything. This matters more for background runs, which nobody watches, and for agent files that come with a repository you cloned.
 - A foreground pi call blocks Claude's turn until pi finishes, and parallel foreground calls block it until the slowest one ends. The live rows keep ticking, but for long work prefer background runs.
 - With `background: "auto"`, a session whose Agent tool lacks `run_in_background` runs **every** pi call in the background, short ones included. That costs an extra round trip for a quick lookup. Set `background: "never"` to opt out.
 - A follow-up always runs in the background and answers through a task notification, even when the first run was in the foreground. A session without the `SendMessage` tool can't send one (`/pi doctor` says whether it's there).
@@ -246,7 +283,7 @@ By default pi runs isolated (`--no-extensions --no-skills --no-prompt-templates 
 - Background runs aren't tied to Esc. Stop one with `/pi runs stop`; otherwise only the watchdogs, the cost cap or the session ending do.
 - The cost cap and the spend totals rely on the cost pi reports, which comes from the provider's prices as pi knows them. Treat them as estimates.
 - An isolated run starts from your last commit, without uncommitted changes or untracked files, so a project that needs an install step needs it again in the copy.
-- An agent file's `mcpServers` isn't applied: pi agents use pi's own MCP servers (`pi mcp add`).
+- An agent file's `mcpServers` names servers Claude Code has configured. A server written out in the file itself isn't run.
 - A pi agent file only runs through the Agent tool: workflows, teammates and `claude --agent` can't run it on pi.
 - `pi --list-models` only lists providers pi can see. Sign in with pi first.
 
@@ -257,7 +294,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-Tests live in `tests/`. `tests/pi.test.ts` covers the pure logic: stream, argv, options, the background decision, watchdogs and failure messages. `tests/agents.test.ts` covers agent files: frontmatter, the field and tool mapping, which file wins, and the files `/pi profile` writes. `tests/doctor.test.ts` covers the checks behind `/pi doctor`, and `tests/runs.test.ts` the runs list and the spend totals. `tests/register.test.tsx` drives the hooks against the engine's test kit, with fake `pi` processes behind `process.spawn` on a mocked clock (slow, silent, hung, stalled-then-resumed, failing-over, compacting and parallel runs, follow-ups and queued messages, isolated, capped and stopped runs) and agent files in an in-memory file system.
+Tests live in `tests/`. `tests/pi.test.ts` covers the pure logic: stream, argv, options, the background decision, watchdogs and failure messages. `tests/agents.test.ts` covers agent files: frontmatter, the field and tool mapping, which file wins, and the files `/pi profile` writes. `tests/doctor.test.ts` covers the checks behind `/pi doctor`, `tests/runs.test.ts` the runs list and the spend totals, `tests/rules.test.ts` the deny rules and the pi extension, and `tests/mcp.test.ts` which MCP servers a run gets. `tests/register.test.tsx` drives the hooks against the engine's test kit, with fake `pi` processes behind `process.spawn` on a mocked clock (slow, silent, hung, stalled-then-resumed, failing-over, compacting and parallel runs, follow-ups and queued messages, isolated, capped and stopped runs) and agent files in an in-memory file system.
 
 CI runs both commands on every push and pull request. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 

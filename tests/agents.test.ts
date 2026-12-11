@@ -8,6 +8,7 @@ import {
   isPiModelRef,
   listOf,
   mapTools,
+  mcpServersOf,
   parseFrontmatter,
   parsePiAgent,
   projectAgentDirs,
@@ -117,14 +118,26 @@ test('notes say what pi did not apply, including where MCP servers come from', a
     '/x.md',
     'project',
   )
-  expect(def?.unapplied).toEqual(['mcpServers', 'permissionMode'])
-  const notes = agentNotes({ def: def!, unmapped: ['WebFetch'], missingSkills: ['nope'] })
+  // The servers a file names are its run's; they are no longer a field pi ignores.
+  expect(def?.mcpServers).toEqual(['github'])
+  expect(def?.unapplied).toEqual(['permissionMode'])
+  const notes = agentNotes({ def: def!, unmapped: ['WebFetch'], missingSkills: ['nope'], isMcpOff: true })
   expect(notes).toEqual([
     'tools with no pi equivalent were left out: WebFetch',
-    'mcpServers is not applied: pi agents use the MCP servers configured in pi (add them with `pi mcp add`)',
+    'mcpServers: the file’s tools list names no MCP tool, so github cannot be called; add mcp__<server> to tools'.replace('’', "'"),
     'not applied on pi: permissionMode',
     'skills not found: nope',
   ])
+  expect(agentNotes({ def: def!, unmapped: [], missingSkills: [] })).toEqual(['not applied on pi: permissionMode'])
+
+  // A server written out in the file is counted, not run.
+  expect(mcpServersOf(undefined)).toBeUndefined()
+  expect(mcpServersOf(['github', 'slack:', 'github'])).toEqual({ names: ['github'], inline: 1 })
+  expect(mcpServersOf('github, sentry')).toEqual({ names: ['github', 'sentry'], inline: 0 })
+  expect(mcpServersOf({ slack: '' })).toEqual({ names: [], inline: 1 })
+  const inline = parsePiAgent(REVIEWER.replace('color: blue', 'mcpServers:\n  - slack:\n      command: npx'), '/x.md', 'project')
+  expect(inline?.mcpServers).toEqual([])
+  expect(agentNotes({ def: inline!, unmapped: [], missingSkills: [] })[0]).toContain('a server written out in the agent file is not run on pi')
   expect(bridgeNote([])).toBeUndefined()
   expect(bridgeNote(['a', 'b'])).toBe('[pi bridge: a; b.]')
 })

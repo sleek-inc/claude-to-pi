@@ -105,6 +105,8 @@ export type RunPlan = {
   maxTurns?: number
   /** Lines the bridge appends to the report (fields pi did not apply). */
   notes?: string[]
+  /** The MCP servers the agent file names; unset: every server Claude Code shares with pi runs. */
+  mcpServers?: string[]
 }
 
 /**

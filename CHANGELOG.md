@@ -2,6 +2,29 @@
 
 Notable changes to the pi plugin for Claude Code. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-11
+
+Claude Code's permission deny rules and MCP servers now reach inside pi runs, through a small pi extension the plugin ships and loads itself.
+
+### Added
+
+- **Deny rules inside pi.** The `permissions.deny` rules of your Claude Code settings are applied to pi's tool calls: `Bash` rules on each part of a compound command, `Read` rules on `read`, `grep`, `find` and `ls`, `Edit` and `Write` rules on `edit` and `write`, and `mcp__…` rules on pi's MCP tools. A blocked call tells the model which rule it broke, and the report counts blocked calls by rule.
+- **Claude Code's MCP servers in pi runs.** A run gets the project's `.mcp.json` servers you approved in Claude Code and the servers you added yourself, for that run only.
+- **`mcpServers` in agent files.** A list of server names narrows a run to those servers. A name that isn't configured, or isn't approved, is said in the report.
+- `/pi doctor` lists the rules and servers that reach pi runs, and the servers that don't with the reason.
+- Options `denyRules` and `shareMcpServers` (both on by default).
+
+### Changed
+
+- **Runs that used to go through may now be blocked**, where a pi agent's tool call breaks one of your deny rules. That is the point of the release; turn `denyRules` off to get the old behaviour.
+- A run is refused when Claude Code's settings can't be read, instead of started without your rules.
+- An agent file's `mcpServers` used to be ignored with a note. A server written out in the file itself is still not run.
+
+### Not covered
+
+- `ask` and `allow` rules, permission modes and prompts: nobody can be asked from inside a pi run.
+- Like Claude Code's own rules, this is not a sandbox: a `Read` rule doesn't stop a `bash` command from reading the file.
+
 ## [0.6.0] - 2026-12-11
 
 Running several models on one task is now safe, and you can see and control what runs cost.
@@ -70,7 +93,8 @@ pi agents behave more like Claude Code's own subagents: they can be sent follow-
 - `/pi` to pick the default model, map the Agent tool's model tiers, and add profiles.
 - Watchdogs for hung tools and runaway runs, and the `using-pi-subagents` skill.
 
-[0.6.0]: https://github.com/tistaharahap/claude-to-pi/compare/196e023...HEAD
+[0.7.0]: https://github.com/tistaharahap/claude-to-pi/compare/86b6a38...HEAD
+[0.6.0]: https://github.com/tistaharahap/claude-to-pi/compare/196e023...86b6a38
 [0.5.0]: https://github.com/tistaharahap/claude-to-pi/compare/32e990d...196e023
 [0.4.0]: https://github.com/tistaharahap/claude-to-pi/compare/2a729c4...32e990d
 [0.3.0]: https://github.com/tistaharahap/claude-to-pi/compare/14287fa...2a729c4

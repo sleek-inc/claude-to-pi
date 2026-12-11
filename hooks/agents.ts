@@ -127,7 +127,21 @@ export function agentFileOf(text: string, path: string, scope: AgentScope): Agen
 }
 
 /** Frontmatter keys an agent file may set that a pi run does not apply. */
-const UNAPPLIED_KEYS = ['mcpServers', 'hooks', 'permissionMode', 'memory'] as const
+const UNAPPLIED_KEYS = ['hooks', 'permissionMode', 'memory'] as const
+
+/**
+ * The servers an agent file's `mcpServers` names. Claude Code also takes a
+ * server written out in the file; pi gets servers by name only, so those are
+ * counted and said, not run.
+ */
+export function mcpServersOf(v: FmValue | undefined): { names: string[]; inline: number } | undefined {
+  if (v === undefined || v === '') return undefined
+  // A map, or list items that open one (`- slack:`), are servers written out in the file.
+  if (typeof v === 'object' && !Array.isArray(v)) return { names: [], inline: Object.keys(v).length }
+  const items = listOf(v) ?? []
+  const names = items.filter(item => /^[\w.-]+$/.test(item))
+  return { names: [...new Set(names)], inline: items.length - names.length }
+}
 
 /** A pi agent defined in a Claude Code agent file. */
 export type PiAgentDef = {
@@ -146,6 +160,10 @@ export type PiAgentDef = {
   background: boolean
   maxTurns?: number
   isolation?: string
+  /** The MCP servers the file names: the run gets these, of the ones Claude Code has configured. */
+  mcpServers?: string[]
+  /** Servers the file writes out in full, which a pi run does not get. */
+  inlineMcpServers: number
   /** Keys the file sets that pi does not apply (see UNAPPLIED_KEYS). */
   unapplied: string[]
 }
@@ -164,6 +182,7 @@ export function parsePiAgent(text: string, path: string, scope: AgentScope): PiA
   const disallowedTools = listOf(data.disallowedTools)
   const maxTurns = typeof data.maxTurns === 'number' && data.maxTurns > 0 ? data.maxTurns : undefined
   const isolation = typeof data.isolation === 'string' && data.isolation.trim() !== '' ? data.isolation.trim() : undefined
+  const mcp = mcpServersOf(data.mcpServers)
   return {
     name,
     description: typeof data.description === 'string' ? data.description : '',
@@ -179,6 +198,8 @@ export function parsePiAgent(text: string, path: string, scope: AgentScope): PiA
     background: data.background === true,
     ...(maxTurns !== undefined ? { maxTurns } : {}),
     ...(isolation !== undefined ? { isolation } : {}),
+    ...(mcp !== undefined ? { mcpServers: mcp.names } : {}),
+    inlineMcpServers: mcp?.inline ?? 0,
     unapplied: UNAPPLIED_KEYS.filter(k => data[k] !== undefined && data[k] !== '' && !(Array.isArray(data[k]) && (data[k] as string[]).length === 0)),
   }
 }
@@ -269,15 +290,27 @@ export function thinkingOf(effort: string | undefined): string | undefined {
 }
 
 /** What the bridge tells the orchestrator about fields of an agent file pi did not apply. */
-export function agentNotes(opts: { def: PiAgentDef; unmapped: readonly string[]; missingSkills: readonly string[] }): string[] {
+export function agentNotes(opts: {
+  def: PiAgentDef
+  unmapped: readonly string[]
+  missingSkills: readonly string[]
+  /** Whether the file's `tools` leave the run without MCP. */
+  isMcpOff?: boolean
+}): string[] {
   const { def, unmapped, missingSkills } = opts
   const notes: string[] = []
   if (unmapped.length > 0) notes.push(`tools with no pi equivalent were left out: ${unmapped.join(', ')}`)
-  if (def.unapplied.includes('mcpServers')) {
-    notes.push('mcpServers is not applied: pi agents use the MCP servers configured in pi (add them with `pi mcp add`)')
+  if (def.inlineMcpServers > 0) {
+    notes.push(
+      'mcpServers: a server written out in the agent file is not run on pi; name one that Claude Code has configured (.mcp.json, or claude mcp add)',
+    )
   }
-  const others = def.unapplied.filter(k => k !== 'mcpServers')
-  if (others.length > 0) notes.push(`not applied on pi: ${others.join(', ')}`)
+  if (opts.isMcpOff === true && (def.mcpServers?.length ?? 0) > 0) {
+    notes.push(
+      `mcpServers: the file's tools list names no MCP tool, so ${def.mcpServers?.join(', ') ?? ''} cannot be called; add mcp__<server> to tools`,
+    )
+  }
+  if (def.unapplied.length > 0) notes.push(`not applied on pi: ${def.unapplied.join(', ')}`)
   if (missingSkills.length > 0) notes.push(`skills not found: ${missingSkills.join(', ')}`)
   return notes
 }

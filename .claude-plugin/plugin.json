@@ -1,6 +1,6 @@
 {
   "name": "pi",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Run Claude Code subagents on the pi coding agent, with any pi provider and model.",
   "author": {
     "name": "Batista Harahap"
@@ -24,6 +24,18 @@
       "type": "boolean",
       "title": "Isolate pi subagents",
       "description": "Run pi with --no-extensions, --no-prompt-templates and --no-themes so your interactive pi packages don't change subagent behaviour.",
+      "default": true
+    },
+    "denyRules": {
+      "type": "boolean",
+      "title": "Apply Claude Code deny rules in pi",
+      "description": "Block pi tool calls that break a deny rule of your Claude Code permission settings (Bash, Read, Edit, Write and MCP rules), through an extension the plugin loads into each pi run.",
+      "default": true
+    },
+    "shareMcpServers": {
+      "type": "boolean",
+      "title": "Share Claude Code MCP servers with pi",
+      "description": "Give pi runs the MCP servers configured in Claude Code for the project: approved .mcp.json servers and the ones you added yourself. An agent file's mcpServers picks among them. Off: pi runs use only pi's own servers, and the ones an agent file names.",
       "default": true
     },
     "background": {

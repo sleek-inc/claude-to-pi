@@ -2,6 +2,7 @@
 // model references, argv, the event stream, and the Agent tool's record.
 // Nothing here touches `$`, so it is tested directly.
 
+import { blockedRuleOf } from '../pi/rules'
 import type { PiModel, PiModelRow, PiProfile, PiRun, PiSettings, PiStep, PiThread, RunPlan } from '../types'
 
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -123,6 +124,8 @@ export function buildArgv(opts: {
   prompt: string
   isolate: boolean
   session?: SessionArgs
+  /** Extension files to load on top (`-e`); they load with `--no-extensions` too. */
+  extensions?: readonly string[]
 }): string[] {
   const { piPath, plan, prompt, isolate, session } = opts
   const argv = [piPath, '--print', '--mode', 'json']
@@ -150,6 +153,7 @@ export function buildArgv(opts: {
   if (plan.mcp === false) argv.push('--no-mcp')
   // Isolation drops pi's built-in extensions; MCP is one, so it comes back by name.
   else if (plan.mcp === true && isolate) for (const ext of MCP_EXTENSIONS) argv.push('-e', ext)
+  for (const ext of opts.extensions ?? []) argv.push('-e', ext)
   if (plan.noContextFiles === true) argv.push('--no-context-files')
   const brief = plan.readOnly ? `${SUBAGENT_BRIEF}\n\n${READ_ONLY_BRIEF}` : SUBAGENT_BRIEF
   const own = plan.prompt?.trim() ?? ''
@@ -192,6 +196,8 @@ export type RunTally = {
   writing: Record<string, { tool: string; path: string; lines: number }>
   /** Tokens and cost by the model that spent them, over every attempt. */
   byModel: Record<string, ModelSpend>
+  /** Tool calls a Claude Code deny rule blocked inside pi, counted by rule. */
+  blocked: Record<string, number>
   /** Tool calls started and not yet ended in this attempt: pi is running a tool, not waiting on the model. */
   openTools: string[]
   /** The pi session this attempt writes, from pi's `session` header. */
@@ -231,6 +237,7 @@ export function newTally(): RunTally {
     files: {},
     writing: {},
     byModel: {},
+    blocked: {},
     openTools: [],
     sawMessage: false,
     turns: 0,
@@ -425,6 +432,16 @@ export function folderInCopy(copy: string, root: string | undefined, cwd: string
   return `${copy}/${cwd.slice(base.length + 1)}`
 }
 
+/** The line a report ends with when Claude Code's deny rules blocked tool calls inside pi; undefined when none were. */
+export function blockedSummary(tally: Pick<RunTally, 'blocked'>): string | undefined {
+  const rules = Object.entries(tally.blocked)
+  if (rules.length === 0) return undefined
+  const total = rules.reduce((n, [, count]) => n + count, 0)
+  return `[pi bridge: ${total} tool call${total === 1 ? ' was' : 's were'} blocked inside pi by the user's Claude Code deny rules: ${rules
+    .map(([rule, count]) => `${rule}${count > 1 ? ` (${count} times)` : ''}`)
+    .join(', ')}. This is the user's setting, not a fault: do not work around it.]`
+}
+
 /** The lines pi's edit and write calls added and removed, over every file. */
 export function lineTotals(tally: Pick<RunTally, 'files'>): { added: number; removed: number } {
   let added = 0
@@ -491,6 +508,11 @@ export function applyEvent(tally: RunTally, event: Json): RunTally {
       if (step !== undefined) {
         step.isDone = true
         step.isError = event.isError === true
+      }
+      // A call the plugin's pi extension blocked says which deny rule did it.
+      if (event.isError === true) {
+        const rule = blockedRuleOf(textOf(((event.result ?? {}) as Json).content))
+        if (rule !== undefined) tally.blocked[rule] = (tally.blocked[rule] ?? 0) + 1
       }
       // Only a call pi reports as done changed the file.
       const wrote = tally.writing[str(event.toolCallId)]
@@ -713,6 +735,10 @@ export type PluginSettings = {
   retries: number
   /** What one run may cost in US dollars before it is stopped; undefined: no cap. */
   costCapUsd?: number
+  /** Whether Claude Code's permission deny rules are applied inside pi runs. */
+  applyDeny: boolean
+  /** Whether pi runs get the MCP servers configured in Claude Code. */
+  shareMcp: boolean
 }
 
 function positive(v: unknown, fallback: number): number {
@@ -740,6 +766,8 @@ export function readOptions(options: Readonly<Record<string, unknown>>): PluginS
     },
     retries: count(options.stallRetries, DEFAULT_STALL_RETRIES),
     ...(positive(options.maxRunCostUsd, 0) > 0 ? { costCapUsd: positive(options.maxRunCostUsd, 0) } : {}),
+    applyDeny: options.denyRules !== false,
+    shareMcp: options.shareMcpServers !== false,
   }
 }
 
@@ -935,6 +963,8 @@ export type FailureCause =
   | { kind: 'stopped' }
   /** It reached the cost cap (US dollars) and was stopped there. */
   | { kind: 'cost'; capUsd: number }
+  /** The bridge did not start it, for the reason given. */
+  | { kind: 'refused'; message: string }
 
 /**
  * Classifies how a run ended: a watchdog kill, the cost cap, a stop from
@@ -1038,6 +1068,10 @@ export function failureMessage(opts: {
       hint =
         'Split the task into smaller runs, use a cheaper model, or ask the user to raise the plugin option maxRunCostUsd. A follow-up to this agent is a new run with a cap of its own.'
       break
+    case 'refused':
+      head = `The pi subagent ${who} was not started. ${cause.message}`
+      hint = ''
+      break
     case 'spawn':
       head = `Could not run ${opts.piPath ?? 'pi'} for ${who}: ${cause.message}`
       hint = 'Check that pi is installed and on PATH, or set the plugin option piPath; /pi doctor checks the setup.'
@@ -1066,7 +1100,7 @@ export function failureMessage(opts: {
   if (opts.notes !== undefined) lines.push(...opts.notes)
   if (opts.continueHint !== undefined) lines.push(opts.continueHint)
   if (opts.resumeHint !== undefined) lines.push(opts.resumeHint)
-  lines.push(hint)
+  if (hint !== '') lines.push(hint)
   return lines.join('\n')
 }
 

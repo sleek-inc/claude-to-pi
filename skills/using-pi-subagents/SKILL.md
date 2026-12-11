@@ -17,7 +17,8 @@ description: Use when the user asks for pi, for a non-Claude model (GPT, Qwen, D
 | User wants a second opinion that isn't Claude | `pi:explore` on that model |
 | Read-only research the user wants done cheaply | `pi:explore` |
 | The user didn't mention pi or another model | Claude's own tools or agents (`Explore`, `general-purpose`) |
-| The task needs Claude Code's MCP servers or permission prompts | Claude's own agents. pi uses the MCP servers configured in pi itself, and never asks for permission. |
+| The task needs Claude Code's permission prompts, or an MCP server that signs in through Claude Code (a claude.ai connector, OAuth) | Claude's own agents. A pi run can't ask the user anything. |
+| The task needs an MCP server configured in Claude Code for the project | A pi agent works: it gets the project's approved `.mcp.json` servers and the user's own for the run. `/pi doctor` lists which. |
 
 ## Choosing the model
 
@@ -110,10 +111,12 @@ A manual Bash run gets none of the plugin's stall recovery, watchdogs or follow-
 | Treating "stopped at its cost cap" or "stopped by the user (/pi runs stop)" as a crash | The user set that cap, or stopped the run. The work is kept: say what happened and ask before continuing with `SendMessage`. Don't just start it again. |
 | Telling the user a background run can't be stopped | `/pi runs stop <agent id>` stops it, and `/pi runs` lists runs with their cost. You can't run slash commands: give the user the line. |
 | Starting a pi agent file from a workflow script or as a teammate | Refused: only the Agent tool reaches pi. Dispatch it with the Agent tool. |
-| Expecting an agent file's `mcpServers`, `hooks` or `permissionMode` on pi | Not applied; the report's `[pi bridge: …]` note says so. pi uses its own MCP servers: tell the user to add what the agent needs with `pi mcp add`. |
+| Expecting an agent file's `hooks` or `permissionMode` on pi | Not applied; the report's `[pi bridge: …]` note says so. |
+| An agent file's `mcpServers` names a server the run didn't get | The report says why: not configured in Claude Code, or a project server the user hasn't approved. Tell the user (`claude mcp add`, or approve it in Claude Code); don't write the server into the agent file. |
+| Working around `[pi bridge: … blocked inside pi by the user's Claude Code deny rules …]` | The user forbade those calls. Report what was blocked and stop there. Don't rerun on another agent, through Bash, or with a reworded command. |
 | Starting a new run to ask about a report, pasting the report back in | `SendMessage` to the agent's `agentId`: it still has its whole context. |
 | Waiting on, or polling for, the answer to a `SendMessage` | It arrives as a task notification. Carry on or end your turn. |
-| Assuming a background `pi:agent` will wait for approvals | pi never asks. It edits files and runs commands without Claude Code's permission prompts. Say so before dispatching `pi:agent` for edits, and prefer `pi:explore` when nothing should change. |
+| Assuming a background `pi:agent` will wait for approvals | pi never asks. It edits files and runs commands without Claude Code's permission prompts; only the user's `deny` rules are applied inside pi, and `ask` rules are not. Say so before dispatching `pi:agent` for edits, and prefer `pi:explore` when nothing should change. |
 | Treating a failed run (unknown model, provider 4xx) as Claude's fault | The error names the pi model. Ask the user to fix it with `/pi`. |
 | Saying an interrupted pi run "did not run", or restarting it from scratch | The user stopped it, and its work is kept. Ask whether to continue it with `SendMessage` or start over, and offer a background run. |
 | Retrying a watchdog kill unchanged | The bridge already resumed stalled runs (and tried any `/pi fallback` models) before it gave up. Split the task, or ask the user to pick another model or add fallbacks with `/pi fallback add <provider/model>`. |

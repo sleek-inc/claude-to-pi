@@ -31,6 +31,8 @@ import {
   renderDoctor,
   versionCheck,
 } from './doctor'
+import { BRIDGE_ENV, type BridgeConfig, parseRules } from '../pi/rules'
+import { type McpServer, bridgeConfig, claudeServers, denyRulesIn, parseJson, serversFor } from './mcp'
 import { addSpend, normalizeSpend, renderRuns, runLine, splitRuns, stopTargets } from './runs'
 import {
   BUILTIN_AGENTS,
@@ -42,6 +44,7 @@ import {
   applyEvent,
   attemptSummary,
   beginAttempt,
+  blockedSummary,
   buildArgv,
   changeSummary,
   classifyEnd,
@@ -259,7 +262,7 @@ async function planAgentFile($: $, def: PiAgentDef, effort?: string): Promise<Ru
   const base = def.model.thinking === undefined && own !== undefined ? { ...def.model, thinking: own } : def.model
   const model = withEffort(base, effort) ?? base
   const prompt = [def.prompt, ...skills.blocks].filter(p => p.trim() !== '').join('\n\n')
-  const notes = agentNotes({ def, unmapped: tools.unmapped, missingSkills: skills.missing })
+  const notes = agentNotes({ def, unmapped: tools.unmapped, missingSkills: skills.missing, isMcpOff: !tools.mcp })
   return {
     agentType: def.name,
     model,
@@ -271,6 +274,7 @@ async function planAgentFile($: $, def: PiAgentDef, effort?: string): Promise<Ru
     ...(def.omitClaudeMd ? { noContextFiles: true } : {}),
     ...(def.maxTurns !== undefined ? { maxTurns: def.maxTurns } : {}),
     ...(notes.length > 0 ? { notes } : {}),
+    ...(def.mcpServers !== undefined ? { mcpServers: def.mcpServers } : {}),
   }
 }
 
@@ -479,7 +483,13 @@ async function checkPiAtStart($: $, piPath: string): Promise<void> {
 }
 
 /** Checks pi, its version, and every model the setup names; the text `/pi doctor` prints. */
-async function runDoctor($: $, piPath: string, s: PiSettings, mode: string): Promise<string> {
+async function runDoctor(
+  $: $,
+  piPath: string,
+  s: PiSettings,
+  mode: string,
+  bridge: { applyDeny: boolean; shareMcp: boolean },
+): Promise<string> {
   const { version, error } = await readPiVersion($, piPath)
   const piCheck = versionCheck(version, piPath, error)
   const agents = await refreshAgents($).catch(() => [] as PiAgentSummary[])
@@ -539,9 +549,47 @@ async function runDoctor($: $, piPath: string, s: PiSettings, mode: string): Pro
         : ''
     }`,
   })
+  // What Claude Code brings into pi runs through the extension the plugin ships.
+  const inside: Check[] = []
+  try {
+    const settings = await $.settings.read()
+    const deny = denyRulesIn(settings)
+    const usable = parseRules(deny).length
+    inside.push(
+      !bridge.applyDeny
+        ? { level: 'warn', text: 'Claude Code deny rules are not applied inside pi runs (plugin option denyRules is off)' }
+        : deny.length === 0
+          ? { level: 'ok', text: 'No deny rules in your Claude Code settings to apply inside pi runs' }
+          : {
+              level: usable === deny.length ? 'ok' : 'warn',
+              text: `${usable} of your ${deny.length} Claude Code deny rule${deny.length === 1 ? '' : 's'} appl${usable === 1 ? 'ies' : 'y'} inside pi runs${
+                usable === deny.length ? '' : ' (the rest could not be read as rules)'
+              }`,
+            },
+    )
+    const servers = await readClaudeServers($, settings)
+    if (!bridge.shareMcp && servers.length > 0) {
+      inside.push({ level: 'ok', text: 'Claude Code MCP servers are not shared with pi runs (plugin option shareMcpServers is off), except the ones an agent file names' })
+    } else {
+      for (const server of servers) {
+        inside.push(
+          server.config !== undefined
+            ? { level: 'ok', text: `MCP server ${server.name} (${server.scope}) is added to pi runs` }
+            : { level: 'warn', text: `MCP server ${server.name} (${server.scope}) is not added to pi runs: ${server.skip ?? 'pi cannot run it'}` },
+        )
+      }
+    }
+  } catch (err) {
+    inside.push({
+      level: bridge.applyDeny ? 'fail' : 'warn',
+      text: `Claude Code's settings could not be read: ${err instanceof Error ? err.message : String(err)}`,
+      ...(bridge.applyDeny ? { fix: 'pi runs are refused until they can be: deny rules cannot be applied without them.' } : {}),
+    })
+  }
   return renderDoctor([
     { title: 'pi executable', checks: [piCheck] },
     { title: 'Models', checks: models },
+    { title: 'Claude Code inside pi runs', checks: inside },
     { title: 'This session', checks: session },
   ])
 }
@@ -574,6 +622,10 @@ type PiJob = {
   costCapUsd?: number
   /** Aborts when the person stops the run from `/pi runs`. */
   stop?: AbortSignal
+  /** Whether Claude Code's deny rules are applied inside the run. */
+  applyDeny: boolean
+  /** Whether the run gets the MCP servers configured in Claude Code. */
+  shareMcp: boolean
 }
 
 type PiOutcome = {
@@ -593,6 +645,8 @@ type PiOutcome = {
   changeNote?: string
   /** Whether the run's worktree is still there (it holds work, or could not be read). */
   isCopyKept?: boolean
+  /** What the bridge has to say about the MCP servers the run asked for and did not get. */
+  bridgeNotes?: string[]
 }
 
 /** The lines a finished run's report ends with: recovery, a turn cap, what it changed, fields pi did not apply. */
@@ -604,9 +658,73 @@ function reportNote(job: PiJob, out: PiOutcome): string | undefined {
       ? `[pi bridge: stopped at the agent's maxTurns (${out.turnCapped}); the answer may be partial.]`
       : undefined,
     out.changeNote,
-    bridgeNote(job.plan.notes ?? []),
+    blockedSummary(out.tally),
+    bridgeNote([...(job.plan.notes ?? []), ...(out.bridgeNotes ?? [])]),
   ].filter((l): l is string => l !== undefined)
   return lines.length === 0 ? undefined : lines.join('\n')
+}
+
+// ------------------------------------------------- Claude Code inside pi
+
+/** Where the pi extension the plugin ships lives: loaded into a run that has rules or servers to apply. */
+function bridgeExtension($: $): string {
+  return `${$.plugin.root}/pi/bridge.ts`
+}
+
+/** The MCP servers Claude Code has configured for the session's project, as pi may use them. */
+async function readClaudeServers($: $, settings: unknown): Promise<McpServer[]> {
+  const cwd = await $.session.cwd()
+  const home = await homeDir($)
+  const dirs = projectDirs(cwd, home)
+  // The project's .mcp.json sits at its root: the closest one up from the session's folder.
+  let mcpJson: unknown
+  for (const dir of dirs) {
+    const text = await readText($, `${dir}/.mcp.json`)
+    if (text !== undefined) {
+      mcpJson = parseJson(text)
+      break
+    }
+  }
+  const claudeJson = home !== undefined ? parseJson(await readText($, `${home}/.claude.json`)) : undefined
+  return claudeServers({ mcpJson, claudeJson, settings, projectDirs: dirs })
+}
+
+/**
+ * What Claude Code hands one pi run through the extension: the person's deny
+ * rules and the MCP servers the run gets, with notes on servers it asked for
+ * and did not get. `deny` is set when the rules could not be read: the run is
+ * then refused, since running without them would quietly drop a protection.
+ */
+async function bridgeFor($: $, job: PiJob): Promise<{ config?: BridgeConfig; notes: string[]; deny?: string }> {
+  const wantsServers = job.plan.mcp !== false && (job.shareMcp || job.plan.mcpServers !== undefined)
+  if (!job.applyDeny && !wantsServers) return { notes: [] }
+  let settings: unknown
+  try {
+    settings = await $.settings.read()
+  } catch (err) {
+    if (job.applyDeny) {
+      return {
+        notes: [],
+        deny: `The pi bridge could not read Claude Code's permission settings (${err instanceof Error ? err.message : String(err)}), so it cannot apply their deny rules inside pi. The run was not started. Turn the plugin option denyRules off to run without them.`,
+      }
+    }
+    settings = {}
+  }
+  let picked: ReturnType<typeof serversFor> = { mcpServers: {}, notes: [] }
+  if (wantsServers) {
+    try {
+      // An agent file that names servers gets those; with sharing off, a run gets only what a file names.
+      picked = serversFor(await readClaudeServers($, settings), job.plan.mcpServers ?? (job.shareMcp ? undefined : []))
+    } catch {
+      // The servers are an extra: a run goes on with pi's own.
+    }
+  }
+  const config = bridgeConfig({
+    deny: job.applyDeny ? denyRulesIn(settings) : [],
+    mcpServers: picked.mcpServers,
+    root: job.worktree?.path ?? (await $.session.cwd()),
+  })
+  return { ...(config !== undefined ? { config } : {}), notes: picked.notes }
 }
 
 // ---------------------------------------------------------------- worktrees
@@ -768,6 +886,13 @@ async function runPi(
 
   const tally = newTally()
   const history: string[] = []
+  // Claude Code's deny rules and MCP servers, for the extension each attempt loads.
+  const bridge = await bridgeFor($, job)
+  const env: Record<string, string> = {
+    PI_SUBAGENT: '1',
+    ...(bridge.config !== undefined ? { [BRIDGE_ENV]: JSON.stringify(bridge.config) } : {}),
+  }
+  const extensions = bridge.config !== undefined ? [bridgeExtension($)] : []
   let stderr = ''
   let lastDraw = Number.NEGATIVE_INFINITY
   let hasOutput = false
@@ -792,7 +917,7 @@ async function runPi(
   const attempt = async (argv: string[], stallMs: number): Promise<AttemptEnd> => {
     const end: AttemptEnd = {}
     let lastEventAt = await $.clock.now()
-    const child = $.process.spawn({ argv, env: { PI_SUBAGENT: '1' }, ...(job.cwd !== undefined ? { cwd: job.cwd } : {}) })
+    const child = $.process.spawn({ argv, env, ...(job.cwd !== undefined ? { cwd: job.cwd } : {}) })
     const iter = child[Symbol.asyncIterator]()
     let tick: Promise<'tick'> | undefined
     let pull: Promise<Pull> | undefined
@@ -894,6 +1019,10 @@ async function runPi(
   let turnCapped: number | undefined
   let stallMs = stallLimitFor(job.limits, 0)
   for (let n = 0; ; n++) {
+    if (bridge.deny !== undefined) {
+      cause = { kind: 'refused', message: bridge.deny }
+      break
+    }
     stallMs = stallLimitFor(job.limits, n)
     const attemptStart = await $.clock.now()
     const isResume = resumeFrom !== undefined
@@ -902,6 +1031,7 @@ async function runPi(
       plan: { ...job.plan, ...(model !== undefined ? { model } : {}) },
       prompt: isResume ? CONTINUE_PROMPT : job.prompt,
       isolate: job.isolate,
+      extensions,
       session: isResume
         ? { dir: job.sessionDir, fork: resumeFrom }
         : { dir: job.sessionDir, id: job.continueSession ?? crypto.randomUUID() },
@@ -974,7 +1104,7 @@ async function runPi(
                 }.`,
               }
             : {}),
-          ...(changeNote !== undefined ? { notes: [changeNote] } : {}),
+          notes: [changeNote, blockedSummary(tally), bridgeNote(bridge.notes)].filter((l): l is string => l !== undefined),
         })
       : undefined
   const status: PiRun['status'] =
@@ -992,6 +1122,7 @@ async function runPi(
     ...(kept !== undefined ? { sessionId: kept } : {}),
     ...(changeNote !== undefined ? { changeNote } : {}),
     ...(copy?.isKept === true ? { isCopyKept: true } : {}),
+    ...(bridge.notes.length > 0 ? { bridgeNotes: bridge.notes } : {}),
   }
 }
 
@@ -1284,7 +1415,7 @@ export const register: Register = (on, options) => {
   const claimed = new Set<string>()
 
   // The agents this module has a pi process running for, and how one is continued.
-  const { piPath, isolate, background, limits, retries, costCapUsd } = readOptions(options)
+  const { piPath, isolate, background, limits, retries, costCapUsd, applyDeny, shareMcp } = readOptions(options)
 
   const threads: Threads = {
     instance: crypto.randomUUID(),
@@ -1308,6 +1439,8 @@ export const register: Register = (on, options) => {
       ...(thread.worktree !== undefined ? { worktree: thread.worktree } : {}),
       ...(costCapUsd !== undefined ? { costCapUsd } : {}),
       stop: armStop(threads, thread.agentId),
+      applyDeny,
+      shareMcp,
     }),
   }
 
@@ -1413,6 +1546,8 @@ export const register: Register = (on, options) => {
       ...(copy !== undefined ? { cwd: copy.cwd, worktree: copy.worktree } : {}),
       ...(costCapUsd !== undefined ? { costCapUsd } : {}),
       stop: armStop(threads, agentId),
+      applyDeny,
+      shareMcp,
     }
 
     // Where a background run, and any follow-up to this agent, writes its progress.
@@ -1682,7 +1817,7 @@ export const register: Register = (on, options) => {
       return { text: describe(s, agents, await $.session.cwd(), await homeDir($)) }
     }
     if (sub === 'help') return { text: HELP }
-    if (sub === 'doctor' || sub === 'check') return { text: await runDoctor($, piPath, s, background) }
+    if (sub === 'doctor' || sub === 'check') return { text: await runDoctor($, piPath, s, background, { applyDeny, shareMcp }) }
 
     if (sub === 'runs' || sub === 'run') {
       const [action, target] = rest
