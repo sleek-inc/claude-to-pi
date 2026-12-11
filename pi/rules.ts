@@ -83,17 +83,23 @@ function escapeRegex(s: string): string {
 
 // ------------------------------------------------------------------- bash
 
+// What may stand before a command without being part of it: `VAR=value`
+// assignments, and the words that open a loop's or a condition's body.
+const LEAD = /^(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)|do|then|else|elif|if|while|until|time|!|\{)\s+/
+
 /**
  * The commands a shell line runs, as far as splitting on operators tells:
  * the line itself, and each part between `;`, `&`, `|`, newlines, `$(`, `(`,
- * `)` and backticks, without leading `VAR=value` assignments.
+ * `)` and backticks, without leading `VAR=value` assignments or the keyword
+ * that opens a loop's or a condition's body. Claude Code likewise applies a
+ * deny rule when any subcommand matches it.
  */
 export function commandParts(command: string): string[] {
   const parts = [command, ...command.split(/[;&|\n`()]|\$\(/)]
   const seen = new Set<string>()
   for (const part of parts) {
     let p = part.trim()
-    while (/^[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+/.test(p)) p = p.replace(/^[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+/, '')
+    while (LEAD.test(p)) p = p.replace(LEAD, '')
     if (p !== '') seen.add(p)
   }
   return [...seen]

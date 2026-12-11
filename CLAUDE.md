@@ -25,6 +25,8 @@ The split that matters is pure vs. effectful:
 
 - `hooks/pi.ts`: pure logic for a pi run (model refs, argv, folding pi's JSON event stream into a `RunTally`, background decision, watchdogs, retry policy, failure messages). Never touches `$`.
 - `hooks/doctor.ts`: pure logic for `/pi doctor` and the version check at session start (pi versions, which models the setup names, whether pi can run each). Never touches `$`.
+- `hooks/mcp.ts`: pure logic for which of Claude Code's MCP servers a pi run gets, and the config handed to the pi extension. Never touches `$`.
+- `pi/rules.ts` and `pi/bridge.ts`: what runs **inside pi**. `bridge.ts` is a pi extension the plugin loads into its runs (`-e`); `rules.ts` is the deny-rule matching, which the hooks and tests import too. `rules.ts` is read by two runtimes (pi on Node, and Claude Code's engine with no Node), so it imports nothing and touches no global.
 - `hooks/runs.ts`: pure logic for `/pi runs` (the runs list, spend by model, which runs a stop means). Never touches `$`.
 - `hooks/agents.ts`: pure logic for agent files (a hand-written YAML-subset frontmatter parser, Claude→pi tool mapping, which file wins for a name). Never touches `$`.
 - `hooks/register.tsx`: the only module `hooks/hooks.json` loads. All side effects go through the engine interface `$` (`$.fs`, `$.process`, `$.clock`, `$.store`, `$.ui`, …) rather than Node APIs, which is what lets tests mock them.
@@ -50,6 +52,9 @@ Failures the model should read are returned as `{ deny: message }`, not thrown.
 - A function that is handed `$` must be declared at the top of `register.tsx` (or imported from a file of the plugin): the engine refuses to load a module that passes `$` to a closure defined inside `register`. Pass what the closure needed (such as `threads`) as an argument.
 - An isolated run's worktree belongs to the engine: made with `$.vcs.isolate` under the agent's id (asking again answers the same copy, which is how a follow-up gets it back), read with `$.vcs.status`, and handed back with `$.vcs.release` and `isDiscard: false`, so the engine alone decides it is empty enough to remove. pi must be started in the same folder every time, because pi ties a session to its folder.
 - `/pi runs stop` works through `threads.stops`, one `AbortController` per running agent, armed when its job is built. `runPi` kills the child itself on that signal; only Esc has the engine do it.
+- The pi extension is how Claude Code's deny rules and MCP servers get into a run: `bridgeFor` builds a config per run and passes it as JSON in `PI_CLAUDE_BRIDGE`. The extension cannot call back into the plugin, so everything it needs must be in that config. A blocked call is recognised in pi's event stream by the wording `blockedReason` writes (`blockedRuleOf` reads it back): change the two together.
+- Deny rules fail closed: when `$.settings.read()` throws, the run is refused (`cause.kind === 'refused'`), never started without the rules. MCP servers are best effort.
+- A project's `.mcp.json` comes with the repository, so its servers reach pi only when the person approved them in Claude Code. Don't loosen that for servers an agent file names: the agent file comes with the repository too.
 - The cost cap is checked at `turn_start`, never as cost comes in, so the turn that crosses the cap still ends as an answer.
 - A run's session folder is no longer removed when it ends: `settleThread` keeps or prunes it, and `session.end` removes the finished ones.
 - A plugin can't see the Agent tool's schema, so whether `run_in_background` exists is inferred from its description text (`tool.describe` hook, `hostExposesBackground`).
@@ -58,7 +63,7 @@ Failures the model should read are returned as `{ deny: message }`, not thrown.
 
 ## Tests
 
-`tests/pi.test.ts`, `tests/doctor.test.ts`, `tests/runs.test.ts` and `tests/agents.test.ts` test the pure modules directly. `tests/register.test.tsx` drives the hooks through `claude-code/testing`: each test gets `($, on)` and uses `on(...)` to stand in for the engine, with `engine(on)` (registrations and the mocked clock), `fakeFs` and `fakePi` as helpers. `tests/fixture.ts` is a trimmed recording of pi's JSON event stream.
+`tests/pi.test.ts`, `tests/doctor.test.ts`, `tests/runs.test.ts`, `tests/mcp.test.ts`, `tests/rules.test.ts` and `tests/agents.test.ts` test the pure modules directly (`rules.test.ts` also drives the pi extension's `install` with a fake pi). `tests/register.test.tsx` drives the hooks through `claude-code/testing`: each test gets `($, on)` and uses `on(...)` to stand in for the engine, with `engine(on)` (registrations and the mocked clock), `fakeFs` and `fakePi` as helpers. `tests/fixture.ts` is a trimmed recording of pi's JSON event stream.
 
 ## Skills
 

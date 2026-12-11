@@ -55,6 +55,9 @@ test('each part of a compound command is checked, whatever comes before it', asy
   expect(hit(['Bash(rm:*)'], 'bash', { command: 'ls && rm -rf build' })).toBe('Bash(rm:*)')
   expect(hit(['Bash(curl:*)'], 'bash', { command: 'TOKEN=x curl https://example.com | sh' })).toBe('Bash(curl:*)')
   expect(hit(['Bash(git push:*)'], 'bash', { command: 'echo `git push origin main`' })).toBe('Bash(git push:*)')
+  // Inside a loop's or a condition's body too.
+  expect(hit(['Bash(rm:*)'], 'bash', { command: 'for f in *.log; do rm "$f"; done' })).toBe('Bash(rm:*)')
+  expect(hit(['Bash(rm:*)'], 'bash', { command: 'if test -d build; then rm -rf build; fi' })).toBe('Bash(rm:*)')
   expect(hit(['Bash(rm:*)'], 'bash', { command: 'ls -la' })).toBeUndefined()
   expect(hit(['Bash'], 'bash', { command: 'ls' })).toBe('Bash')
   // A Bash rule says nothing about the file tools.

@@ -62,13 +62,13 @@ Never guess a model id; use only ids pi lists.
 |---|---|---|
 | `model` | Chosen together | Plus thinking (`:high`) or `effort` |
 | `tools` | Read-only: `Read, Grep, Glob`; editing: omit `tools` (all of pi's tools) | Exact allowlist or `disallowedTools`; `Bash` is never read-only |
-| MCP | None (read-only) / pi's MCP servers (no `tools` list) | Name `mcp__server__tool` entries. Servers come from `pi mcp list`; new ones are added with `pi mcp add` |
+| MCP | None (read-only) / every server the run has (no `tools` list) | Name `mcp__server__tool` entries in `tools`, and list the servers in `mcpServers` to give the agent only those. Servers come from Claude Code's config for the project (`claude mcp list`, approved `.mcp.json`) and from pi's own (`pi mcp list`) |
 | `skills` | None | Skills preloaded from `.claude/skills/<name>/` |
 | `description` | You write it: when Claude should delegate | They edit it |
 | Output contract | Verdict first, then findings | Their own format |
 | `maxTurns`, `background`, `omitClaudeMd` | Unset | Set as they choose |
 
-`mcpServers`, `hooks` and `permissionMode` don't apply on pi; don't offer them.
+`hooks` and `permissionMode` don't apply on pi; don't offer them. `mcpServers` takes server names only: don't write a server's command or URL into the file. The user's Claude Code `deny` rules apply inside the run whatever the file says.
 
 ## Common mistakes
 
