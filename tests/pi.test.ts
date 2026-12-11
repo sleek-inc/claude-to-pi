@@ -552,6 +552,9 @@ test('messages that waited become one prompt; a run or a reply ends in a task no
 
   expect(taskNotification({ ...base, kind: 'run', error: 'boom' })).toContain('Background pi subagent pi-1 (reviewer: "Review") failed.')
   expect(taskNotification({ ...base, kind: 'reply', error: 'boom' })).toContain('failed while answering your message.')
+  expect(taskNotification({ ...base, kind: 'run', error: 'stopped by the user', isStopped: true })).toContain(
+    'Background pi subagent pi-1 (reviewer: "Review") was stopped.',
+  )
 })
 
 // ------------------------------------------------ what a run changed
@@ -626,7 +629,9 @@ test('a worktree’s note says where it is and what it holds, or that it was rem
   expect(kept).toContain('without any uncommitted changes of your checkout')
   expect(kept).toContain('It holds 2 changed files (M notes.txt, ?? added.txt) and 1 commit of its own.')
   expect(kept).toContain('merge worktree-pi-1')
-  expect(kept).toContain('git worktree remove --force /repo/.claude/worktrees/pi-1')
+  expect(kept).toContain('to drop it, `git worktree remove --force` that folder')
+  // The folder is named once: it is long.
+  expect(kept.split('/repo/.claude/worktrees/pi-1').length).toBe(2)
 
   expect(worktreeNote({ path: '/w', isRemoved: true })).toContain('left no changes there, so the worktree was removed')
   expect(worktreeNote({ path: '/w', isRemoved: false, unknown: 'git was refused' })).toContain(

@@ -1212,12 +1212,13 @@ async function runInBackground($: $, th: Threads, job: PiJob, outputFile: string
   const report = `${out.tally.finalText}${note !== undefined ? `\n\n${note}` : ''}`
   const final = ok
     ? `## ${kind === 'run' ? 'Final report' : 'Reply'}\n\n${report}`
-    : `## Failed\n\n${out.error ?? 'unknown error'}`
+    : `## ${out.cause?.kind === 'stopped' ? 'Stopped' : 'Failed'}\n\n${out.error ?? 'unknown error'}`
   await $.fs.write(outputFile, progressReport(job, out.tally, out.history, final))
   // Messages that waited on this run go to the agent now; this run's own report follows.
   if (thread !== undefined && next !== undefined) launchFollowUp($, th, thread, next)
   const meta = `${out.tally.toolCount} tool uses, ${formatTokens(out.tally.input + out.tally.output + out.tally.cacheRead + out.tally.cacheWrite)} tokens, ${formatDuration(out.durationMs)}`
-  $.ui.toast(`${job.plan.agentType} ${ok ? (kind === 'run' ? 'finished' : 'replied') : 'failed'}: ${job.description}`)
+  const isStopped = out.cause?.kind === 'stopped'
+  $.ui.toast(`${job.plan.agentType} ${ok ? (kind === 'run' ? 'finished' : 'replied') : isStopped ? 'stopped' : 'failed'}: ${job.description}`)
   await $.prompt.submit({
     text: taskNotification({
       kind,
@@ -1227,7 +1228,7 @@ async function runInBackground($: $, th: Threads, job: PiJob, outputFile: string
       model: ranOn,
       meta,
       outputFile,
-      ...(ok ? { report } : { error: out.error ?? 'unknown error' }),
+      ...(ok ? { report } : { error: out.error ?? 'unknown error', isStopped }),
       ...(thread !== undefined ? { continueHint: continueHintFor(job.agentId) } : {}),
     }),
   })

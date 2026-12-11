@@ -399,7 +399,7 @@ export function worktreeNote(opts: {
       ? `, started from commit ${opts.revision.slice(0, 7)}, so without any uncommitted changes of your checkout`
       : ''
   const head = `[pi bridge: the run worked in a git worktree of its own, not in your checkout: ${where}${from}.`
-  const next = `Review it with \`git -C ${opts.path} status\` and \`git -C ${opts.path} diff\`. To take the work, commit it there and merge${opts.branch !== undefined ? ` ${opts.branch}` : ' its branch'}; to drop it, \`git worktree remove --force ${opts.path}\`.]`
+  const next = `Review it with \`git status\` and \`git diff\` in that folder. To take the work, commit it there and merge${opts.branch !== undefined ? ` ${opts.branch}` : ' its branch'}; to drop it, \`git worktree remove --force\` that folder.]`
   if (opts.changes === undefined) {
     return `${head} What it holds could not be read${opts.unknown !== undefined ? ` (${opts.unknown})` : ''}, so it is kept. ${next}`
   }
@@ -1152,13 +1152,16 @@ export function taskNotification(opts: {
   /** The answer, with the bridge's notes; unset when the run failed. */
   report?: string
   error?: string
+  /** Whether the person stopped the run (`/pi runs stop`), which is not a failure. */
+  isStopped?: boolean
   /** How to continue the agent, when its pi session is kept. */
   continueHint?: string
 }): string {
   const who = `${opts.agentId} (${opts.agentType}: "${opts.description}")`
   if (opts.report === undefined) {
+    const how = opts.isStopped === true ? 'was stopped' : 'failed'
     const head =
-      opts.kind === 'run' ? `Background pi subagent ${who} failed.` : `pi subagent ${who} failed while answering your message.`
+      opts.kind === 'run' ? `Background pi subagent ${who} ${how}.` : `pi subagent ${who} ${how} while answering your message.`
     // A failure's own message already says whether and how the agent can be continued.
     return `<task-notification>\n${head} Output file: ${opts.outputFile}\n\n${opts.error ?? 'unknown error'}\n</task-notification>`
   }

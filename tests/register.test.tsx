@@ -1738,7 +1738,7 @@ test('/pi runs lists a running agent and stops it; the stopped run reports back 
   expect(stopped).toContain(`Stopping ${agentId}.`)
   await bg.noticed(1)
   expect(killed).toEqual([true])
-  expect(bg.notices[0]).toContain(`Background pi subagent ${agentId} (pi:agent: "Long job") failed.`)
+  expect(bg.notices[0]).toContain(`Background pi subagent ${agentId} (pi:agent: "Long job") was stopped.`)
   expect(bg.notices[0]).toContain('was stopped by the user (/pi runs stop)')
   expect(bg.notices[0]).toContain('What the agent had written so far:\nHalf done.')
   expect(bg.notices[0]).toContain(`SendMessage with to: "${agentId}"`)

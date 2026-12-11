@@ -25,6 +25,7 @@ The split that matters is pure vs. effectful:
 
 - `hooks/pi.ts`: pure logic for a pi run (model refs, argv, folding pi's JSON event stream into a `RunTally`, background decision, watchdogs, retry policy, failure messages). Never touches `$`.
 - `hooks/doctor.ts`: pure logic for `/pi doctor` and the version check at session start (pi versions, which models the setup names, whether pi can run each). Never touches `$`.
+- `hooks/runs.ts`: pure logic for `/pi runs` (the runs list, spend by model, which runs a stop means). Never touches `$`.
 - `hooks/agents.ts`: pure logic for agent files (a hand-written YAML-subset frontmatter parser, Claude→pi tool mapping, which file wins for a name). Never touches `$`.
 - `hooks/register.tsx`: the only module `hooks/hooks.json` loads. All side effects go through the engine interface `$` (`$.fs`, `$.process`, `$.clock`, `$.store`, `$.ui`, …) rather than Node APIs, which is what lets tests mock them.
 - `types/index.d.ts`: shared types, plus the `PluginState` augmentation that types the plugin's atoms.
@@ -46,6 +47,10 @@ Failures the model should read are returned as `{ deny: message }`, not thrown.
 - `update` writes compare-and-set, so its callback can run more than once: keep it free of side effects. Whether an agent is running is decided inside the `threadsAtom` callback itself (`status` plus the `runner` stamp of this module load), never from a module variable, so two messages can't start two pi processes on one session. A reload changes the stamp, which is how a run it killed is told from a live one.
 - Claude Code answers an interrupted (Esc) tool call with its own fixed "rejected" result and drops the hook's. What an interrupted run did is stored on its thread (`untold`) and attached to the next prompt through `prompt.submit`'s `context`.
 - The test kit can't abort a tool call, so the Esc path is tested from its pure parts and from state a test seeds (`fakeState` in `tests/register.test.tsx`).
+- A function that is handed `$` must be declared at the top of `register.tsx` (or imported from a file of the plugin): the engine refuses to load a module that passes `$` to a closure defined inside `register`. Pass what the closure needed (such as `threads`) as an argument.
+- An isolated run's worktree belongs to the engine: made with `$.vcs.isolate` under the agent's id (asking again answers the same copy, which is how a follow-up gets it back), read with `$.vcs.status`, and handed back with `$.vcs.release` and `isDiscard: false`, so the engine alone decides it is empty enough to remove. pi must be started in the same folder every time, because pi ties a session to its folder.
+- `/pi runs stop` works through `threads.stops`, one `AbortController` per running agent, armed when its job is built. `runPi` kills the child itself on that signal; only Esc has the engine do it.
+- The cost cap is checked at `turn_start`, never as cost comes in, so the turn that crosses the cap still ends as an answer.
 - A run's session folder is no longer removed when it ends: `settleThread` keeps or prunes it, and `session.end` removes the finished ones.
 - A plugin can't see the Agent tool's schema, so whether `run_in_background` exists is inferred from its description text (`tool.describe` hook, `hostExposesBackground`).
 - `PiSettings.profiles` is legacy: kept only so `migrateProfiles` can move old profiles to `~/.claude/agents/` at session start.
@@ -53,7 +58,7 @@ Failures the model should read are returned as `{ deny: message }`, not thrown.
 
 ## Tests
 
-`tests/pi.test.ts`, `tests/doctor.test.ts` and `tests/agents.test.ts` test the pure modules directly. `tests/register.test.tsx` drives the hooks through `claude-code/testing`: each test gets `($, on)` and uses `on(...)` to stand in for the engine, with `engine(on)` (registrations and the mocked clock), `fakeFs` and `fakePi` as helpers. `tests/fixture.ts` is a trimmed recording of pi's JSON event stream.
+`tests/pi.test.ts`, `tests/doctor.test.ts`, `tests/runs.test.ts` and `tests/agents.test.ts` test the pure modules directly. `tests/register.test.tsx` drives the hooks through `claude-code/testing`: each test gets `($, on)` and uses `on(...)` to stand in for the engine, with `engine(on)` (registrations and the mocked clock), `fakeFs` and `fakePi` as helpers. `tests/fixture.ts` is a trimmed recording of pi's JSON event stream.
 
 ## Skills
 

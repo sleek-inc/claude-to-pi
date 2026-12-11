@@ -1,6 +1,6 @@
 {
   "name": "pi",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Run Claude Code subagents on the pi coding agent, with any pi provider and model.",
   "author": {
     "name": "Batista Harahap"
