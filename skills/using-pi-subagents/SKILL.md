@@ -45,6 +45,15 @@ If `/pi status` already maps what the user asked for, dispatch straight away. Ea
 - `run_in_background: true` returns at once. Progress goes to the `outputFile` in the result, and the final report arrives later as a task notification. Don't poll the file.
 - A foreground pi call blocks your turn until pi finishes. When the provider stalls (common on OpenRouter: nothing from the model for 90 s) or fails with a timeout or 5xx, the plugin resumes the run in a fresh pi session on its own, keeping the work done so far, and moves to any `/pi fallback` models on later retries. A report that ends with a `[pi bridge: … attempt failed …]` note recovered this way, and the note names the model it finished on. A run that keeps stalling, has a tool silent for 3 minutes, or runs past 30 minutes fails, and the error names the model, the elapsed time, the attempts, the last tool step and pi's stderr. Read that error before retrying.
 
+## Isolated runs and what a run changed
+
+- **`isolation: "worktree"`** on the Agent call runs pi in a git worktree of its own, started from the last commit. Use it whenever a pi agent may edit and you don't want the user's checkout touched, and always when several editing agents run at once. An agent file can set `isolation: worktree` itself.
+  - The result ends with a `[pi bridge: … git worktree …]` line naming the folder, the branch and the changed files, and carries `worktreePath` and `worktreeBranch`. Nothing lands in the checkout by itself: review the copy (`git -C <path> diff`), then tell the user what you found and let them choose what to take.
+  - The copy has no uncommitted changes and no untracked files. If the task depends on them, say so in the prompt or ask the user to commit first.
+  - A copy left clean is removed. Outside a git repository the call is refused: run without isolation only if the user agrees.
+- **To compare models**, send one isolated call per agent in a single message with the same prompt, then compare the worktrees' diffs.
+- **What actually changed.** Without isolation, a result that edited files ends with `[pi bridge: the files pi changed, from its own edit and write calls: …]`. Trust that line over the model's own summary, and report a mismatch. It doesn't cover what `bash` commands changed, and says so when the run used bash: check `git status` then.
+
 ## Following up
 
 A pi agent keeps its pi session after its run ends, whether it answered, failed with work done, or was interrupted. The Agent result says so (`agentId: pi-… (use SendMessage with to: 'pi-…' …)`), and so do a background run's notification and a failure's message.
@@ -89,14 +98,17 @@ jq -r 'select(.type=="agent_end") | [.messages[] | select(.role=="assistant")] |
 ```
 
 A manual Bash run gets none of the plugin's stall recovery, watchdogs or follow-ups, so give the Bash call a timeout. If that prints nothing, check for a provider error: `jq -r 'select(.type=="message_end" and .message.role=="assistant") | .message | select(.stopReason=="error") | .errorMessage' "$out.jsonl"`, then `tail -5 "$out.err"`.
-- To compare models, send one call per profile in a single message with identical prompts. For proposals, keep runs propose-only ("return a diff, edit nothing") or use `--read-only` profiles, because parallel `pi:agent` runs share one checkout.
+- To compare models, send one call per profile in a single message with identical prompts. Give editing runs `isolation: "worktree"` so each works in a copy of its own; without it parallel `pi:agent` runs share one checkout, so keep them propose-only ("return a diff, edit nothing") or use `--read-only` profiles.
 
 ## Common mistakes
 
 | Mistake | Instead |
 | --- | --- |
 | Putting a model name in the prompt, or `model: "opus"`, to choose a pi model | Use a profile or `/pi model`, and confirm with `resolvedModel` |
-| `isolation: "worktree"` | Not supported, and the call is refused. Use propose-only prompts. |
+| Several `pi:agent` runs editing the same checkout at once | Give each `isolation: "worktree"`, then compare the copies. |
+| Reporting a pi agent's own summary of its edits as fact | Check it against the `[pi bridge: … files pi changed …]` line, or the worktree's status. |
+| Treating "stopped at its cost cap" or "stopped by the user (/pi runs stop)" as a crash | The user set that cap, or stopped the run. The work is kept: say what happened and ask before continuing with `SendMessage`. Don't just start it again. |
+| Telling the user a background run can't be stopped | `/pi runs stop <agent id>` stops it, and `/pi runs` lists runs with their cost. You can't run slash commands: give the user the line. |
 | Starting a pi agent file from a workflow script or as a teammate | Refused: only the Agent tool reaches pi. Dispatch it with the Agent tool. |
 | Expecting an agent file's `mcpServers`, `hooks` or `permissionMode` on pi | Not applied; the report's `[pi bridge: …]` note says so. pi uses its own MCP servers: tell the user to add what the agent needs with `pi mcp add`. |
 | Starting a new run to ask about a report, pasting the report back in | `SendMessage` to the agent's `agentId`: it still has its whole context. |

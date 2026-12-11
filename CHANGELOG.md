@@ -2,6 +2,23 @@
 
 Notable changes to the pi plugin for Claude Code. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-11
+
+Running several models on one task is now safe, and you can see and control what runs cost.
+
+### Added
+
+- **Worktree isolation.** `isolation: "worktree"` on the Agent call, or `isolation: worktree` in an agent file, runs pi in a git worktree that Claude Code makes for the agent, started from the last commit. The report says where the copy is and what it holds, read from git; a copy left clean is removed. Follow-ups work in the same copy.
+- **A verified change summary.** A report ends with the files pi's own `edit` and `write` calls changed, with lines added and removed, counting only calls pi reported as done. The Agent record carries the line totals.
+- **`/pi runs`.** Lists the runs going and ended with their model, time, tools, tokens and cost, and what each model has spent in this session and over all sessions. In a terminal it opens a view with a Stop button on each run.
+- **`/pi runs stop <agent id>|all`.** Stops a run, background runs included. The stopped run reports back with what it had written, and its session is kept for a follow-up.
+- **A cost cap.** The `maxRunCostUsd` option stops a run before the model turn it has no money left for.
+
+### Changed
+
+- `isolation: "worktree"` used to be refused for pi agents. `isolation: "remote"` still is.
+- A background run that ends on `/pi runs stop` says it was stopped, not that it failed.
+
 ## [0.5.0] - 2026-12-11
 
 pi agents behave more like Claude Code's own subagents: they can be sent follow-ups, an interrupted run is kept, and pi's own pauses are no longer mistaken for a stalled provider.
@@ -53,7 +70,8 @@ pi agents behave more like Claude Code's own subagents: they can be sent follow-
 - `/pi` to pick the default model, map the Agent tool's model tiers, and add profiles.
 - Watchdogs for hung tools and runaway runs, and the `using-pi-subagents` skill.
 
-[0.5.0]: https://github.com/tistaharahap/claude-to-pi/compare/32e990d...HEAD
+[0.6.0]: https://github.com/tistaharahap/claude-to-pi/compare/196e023...HEAD
+[0.5.0]: https://github.com/tistaharahap/claude-to-pi/compare/32e990d...196e023
 [0.4.0]: https://github.com/tistaharahap/claude-to-pi/compare/2a729c4...32e990d
 [0.3.0]: https://github.com/tistaharahap/claude-to-pi/compare/14287fa...2a729c4
 [0.2.0]: https://github.com/tistaharahap/claude-to-pi/compare/df4a4fb...14287fa

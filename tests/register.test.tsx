@@ -1273,7 +1273,7 @@ test('what an interrupted run had done reaches the model with the next prompt, a
   state.set('pi/threads', {
     version: 1,
     value: {
-      shape: 'threads-1',
+      shape: 'threads-2',
       value: {
         [agentId]: {
           agentId,
@@ -1503,13 +1503,292 @@ test('a pi agent started outside the Agent tool is refused; others spawn', async
   expect(other.deny).toBeUndefined()
 })
 
-test('an agent file asking for worktree isolation is refused with the file named', async ($, on) => {
+// ------------------------------------------------ worktrees, changes, cost and /pi runs
+
+/** The engine's worktrees, in memory: what was made, what each holds, what was released. */
+function fakeVcs(on: On, opts: { deny?: string; holds?: Record<string, { path: string; state: string }[]> } = {}) {
+  const made: { name: string; from: string; base: string }[] = []
+  const released: { name: string; isDiscard: boolean }[] = []
+  on('vcs.isolate', (_, e) => {
+    if (opts.deny !== undefined) return { deny: opts.deny }
+    made.push({ name: e.name, from: e.from, base: e.base })
+    return { path: `/proj/.claude/worktrees/${e.name}`, vcs: 'git', branch: `worktree-${e.name}`, revision: 'a26da91f1298a5ed' }
+  })
+  on('vcs.detect', () => ({ vcs: 'git', root: '/proj', mainRoot: null, revision: 'a26da91f1298a5ed', branch: 'main', defaultBranch: 'main', remote: null }))
+  on('vcs.status', (_, e) => ({ changes: opts.holds?.[e.path] ?? opts.holds?.['*'] ?? [], unpublished: 0 }) as never)
+  on('vcs.release', (_, e) => {
+    released.push({ name: e.name, isDiscard: e.isDiscard })
+    return { isReleased: true as const }
+  })
+  return { made, released }
+}
+
+/** A fake pi that records where each run was started. */
+function fakePiAt(on: On, lines: readonly string[] = FIXTURE_LINES) {
+  const runs: { argv: string[]; cwd?: string }[] = []
+  on('process.spawn', async function* (_, e) {
+    runs.push({ argv: [...e.argv], ...(e.cwd !== undefined ? { cwd: e.cwd } : {}) })
+    yield { stream: 'stdout' as const, text: lines.join('\n') + '\n' }
+    return { value: { code: 0, signal: null } }
+  })
+  return runs
+}
+
+test('isolation: "worktree" runs pi in a worktree of its own and reports what it holds', async ($, on) => {
   engine(on)
   mock.store(on)
+  const bg = backgroundHooks(on)
+  const vcs = fakeVcs(on, { holds: { '*': [{ path: 'src/a.ts', state: 'modified' }, { path: 'src/new.ts', state: 'untracked' }] } })
+  const runs = fakePiAt(on)
+
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({
+    tool: 'Agent',
+    description: 'Try the refactor',
+    prompt: 'refactor src',
+    subagent_type: 'pi:agent',
+    isolation: 'worktree',
+  })
+  expect(ran.deny).toBeUndefined()
+  const record = ran.result as { agentId: string; worktreePath?: string; worktreeBranch?: string; content: { text: string }[] }
+  const copy = `/proj/.claude/worktrees/${record.agentId}`
+  // The copy is named after the agent and starts from what the session's folder has committed.
+  expect(vcs.made).toEqual([{ name: record.agentId, from: '/proj', base: 'head' }])
+  expect(runs[0]?.cwd).toBe(copy)
+  expect(record.worktreePath).toBe(copy)
+  expect(record.worktreeBranch).toBe(`worktree-${record.agentId}`)
+  const text = record.content[0]?.text ?? ''
+  expect(text).toContain(`not in your checkout: ${copy} (branch worktree-${record.agentId}), started from commit a26da91`)
+  expect(text).toContain('It holds 2 changed files (M src/a.ts, ?? src/new.ts).')
+  // A copy that holds work stays.
+  expect(vcs.released).toEqual([])
+
+  // A follow-up works in the same copy (asked for again, in case it was removed).
+  await $.session.send({ to: record.agentId, text: 'Now add tests.', origin: { kind: 'model' } })
+  await bg.noticed(1)
+  expect(runs[1]?.cwd).toBe(copy)
+  expect(vcs.made.length).toBe(2)
+  expect(bg.notices[0]).toContain('It holds 2 changed files')
+})
+
+test('an agent file’s isolation: worktree works the same; a copy left clean is removed', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  on('ui.toast', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '1.8.0\n', stderr: '' } }) as never)
+  const vcs = fakeVcs(on)
+  const runs = fakePiAt(on)
   fakeFs(on, { '/proj/.claude/agents/w.md': '---\nname: w\ndescription: x\nmodel: pi:a/b\nisolation: worktree\n---\n' })
+
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
   const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'w' })
-  expect(ran.deny).toContain('does not support isolation "worktree" (set in /proj/.claude/agents/w.md)')
+  const record = ran.result as { agentId: string; worktreePath?: string; content: { text: string }[] }
+  expect(runs[0]?.cwd).toBe(`/proj/.claude/worktrees/${record.agentId}`)
+  expect(record.content[0]?.text).toContain('left no changes there, so the worktree was removed')
+  expect(record.worktreePath).toBeUndefined()
+  // Handed back without discarding: the engine removes only a copy that holds nothing.
+  expect(vcs.released).toEqual([{ name: record.agentId, isDiscard: false }])
+})
+
+test('a worktree that cannot be made refuses the run; other isolation is not pi’s', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  fakeVcs(on, { deny: 'not a git repository' })
+  const runs = fakePiAt(on)
+  fakeFs(on, { '/proj/.claude/agents/r.md': '---\nname: r\ndescription: x\nmodel: pi:a/b\nisolation: remote\n---\n' })
+
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  const denied = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent', isolation: 'worktree' })
+  expect(denied.deny).toBe(
+    'pi:agent could not get a git worktree to run in: not a git repository. Call again without isolation to run it in the session’s own folder.'.replace('’', "'"),
+  )
+  const remote = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent', isolation: 'remote' })
+  expect(remote.deny).toContain('does not support isolation "remote"')
+  const file = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'r' })
+  expect(file.deny).toContain('does not support isolation "remote" (set in /proj/.claude/agents/r.md)')
+  // Never run in the session's own folder instead.
+  expect(runs).toEqual([])
+})
+
+const assistantTurn = (text: string, cost: number, stopReason = 'toolUse') =>
+  JSON.stringify({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      content: text === '' ? [] : [{ type: 'text', text }],
+      provider: 'openrouter',
+      model: 'qwen/qwen3-coder',
+      usage: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: cost } },
+      stopReason,
+    },
+  })
+const turnStart = JSON.stringify({ type: 'turn_start' })
+
+test('a report ends with the files pi itself changed, from its edit and write calls', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  backgroundHooks(on)
+  const patch = '--- src/a.ts\n+++ src/a.ts\n@@ -1 +1,2 @@\n-old\n+new\n+more\n'
+  fakePi(on, [
+    sessionHeader('s1'),
+    userMessage,
+    JSON.stringify({ type: 'tool_execution_start', toolCallId: 'e1', toolName: 'edit', args: { path: 'src/a.ts', edits: [] } }),
+    JSON.stringify({ type: 'tool_execution_end', toolCallId: 'e1', toolName: 'edit', result: { details: { patch } }, isError: false }),
+    JSON.stringify({ type: 'tool_execution_start', toolCallId: 'w1', toolName: 'write', args: { path: 'README.md', content: 'one\ntwo\n' } }),
+    JSON.stringify({ type: 'tool_execution_end', toolCallId: 'w1', toolName: 'write', result: {}, isError: false }),
+    assistantTurn('I changed three files.', 0.01, 'stop'),
+  ])
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+  const record = ran.result as { content: { text: string }[]; toolStats: { linesAdded: number; linesRemoved: number } }
+  // The model says three; its calls say two.
+  expect(record.content[0]?.text).toBe(
+    'I changed three files.\n\n[pi bridge: the 2 files pi changed, from its own edit and write calls: src/a.ts (1 edit, +2 −1); README.md (written, +2 −0).]',
+  )
+  expect(record.toolStats.linesAdded).toBe(4)
+  expect(record.toolStats.linesRemoved).toBe(1)
+})
+
+test(
+  'a run stops at its cost cap before the next model turn; the turn that spends the last of it still answers',
+  { options: { maxRunCostUsd: 0.05 } },
+  async ($, on) => {
+    const clock = engine(on)
+    mock.store(on)
+    backgroundHooks(on)
+    const killed: number[] = []
+    let n = 0
+    on('process.spawn', async function* (_, _e, next) {
+      n++
+      yield { stream: 'stdout' as const, text: `${sessionHeader(`s${n}`)}\n${userMessage}\n${turnStart}\n${assistantTurn('Looking.', 0.03)}\n` }
+      if (n === 1) {
+        // Two turns in, $0.06 spent: a third turn is due. The bridge ends the stream where it reads that.
+        try {
+          yield { stream: 'stdout' as const, text: `${turnStart}\n${assistantTurn('Still looking.', 0.03)}\n${turnStart}\n` }
+          await new Promise<void>(resolve => {
+            if (next.signal.aborted) resolve()
+            next.signal.addEventListener('abort', () => resolve())
+          })
+        } finally {
+          killed.push(1)
+        }
+        return { value: { code: null, signal: 'SIGTERM' } }
+      }
+      // The second turn crosses the cap and is the answer.
+      yield { stream: 'stdout' as const, text: `${turnStart}\n${assistantTurn('Found it. DONE', 0.03, 'stop')}\n` }
+      return { value: { code: 0, signal: null } }
+    })
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const capped = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+    expect(capped.deny).toContain('at its cost cap: it had spent $0.06 of the $0.05 a run may cost')
+    expect(capped.deny).toContain('maxRunCostUsd')
+    expect(capped.deny).toMatch(/SendMessage with to: "pi-[\w-]+" continues it/)
+    // Not retried: the cap is not a provider's fault.
+    expect(n).toBe(1)
+
+    const answered = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+    expect(answered.deny).toBeUndefined()
+    expect((answered.result as { content: { text: string }[] }).content[0]?.text).toBe('Found it. DONE')
+    await clock.settle()
+    expect(killed).toEqual([1])
+  },
+)
+
+const piCommand = ($: Engine, args: string) =>
+  $.command.run({ command: 'pi', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
+
+test('/pi runs lists a running agent and stops it; the stopped run reports back and can be continued', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  const bg = backgroundHooks(on)
+  on('ui.open', () => ({ value: { isPlaced: false, reason: 'no pane here' } }) as never)
+  const killed: boolean[] = []
+  on('process.spawn', async function* (_, _e, next) {
+    yield { stream: 'stdout' as const, text: `${sessionHeader('s1')}\n${userMessage}\n${assistantTurn('Half done.', 0.02)}\n${toolStart(1)}\n` }
+    await new Promise<void>(resolve => {
+      if (next.signal.aborted) resolve()
+      next.signal.addEventListener('abort', () => resolve())
+    })
+    killed.push(true)
+    return { value: { code: null, signal: 'SIGTERM' } }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect((await piCommand($, 'runs')).text).toContain('No pi run is going.')
+  const ran = await $.tool.call({
+    tool: 'Agent',
+    description: 'Long job',
+    prompt: 'x',
+    subagent_type: 'pi:agent',
+    run_in_background: true,
+  } as never)
+  const { agentId } = ran.result as { agentId: string }
+  // Let the run read pi's first events.
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+
+  const listed = (await piCommand($, 'runs list')).text ?? ''
+  expect(listed).toContain('Running (1):')
+  expect(listed).toContain(`${agentId}  pi:agent: Long job  [`)
+  expect(listed).toContain('background')
+  expect((await piCommand($, 'runs stop pi-nope')).text).toContain('No running pi agent matches "pi-nope"')
+
+  const stopped = (await piCommand($, `runs stop ${agentId}`)).text ?? ''
+  expect(stopped).toContain(`Stopping ${agentId}.`)
+  await bg.noticed(1)
+  expect(killed).toEqual([true])
+  expect(bg.notices[0]).toContain(`Background pi subagent ${agentId} (pi:agent: "Long job") was stopped.`)
+  expect(bg.notices[0]).toContain('was stopped by the user (/pi runs stop)')
+  expect(bg.notices[0]).toContain('What the agent had written so far:\nHalf done.')
+  expect(bg.notices[0]).toContain(`SendMessage with to: "${agentId}"`)
+
+  const after = (await piCommand($, 'runs list')).text ?? ''
+  expect(after).toContain('No pi run is going.')
+  expect(after).toContain(`${agentId}  pi:agent: Long job  [interrupted]`)
+  // What the stopped run had spent is counted, for this session and in all.
+  expect(after).toContain('Spent this session, by model:\n  openrouter/qwen/qwen3-coder: 1 run, 1.1k tokens, $0.02')
+  expect(after).toContain('Spent in all, by model:\n  openrouter/qwen/qwen3-coder: 1 run, 1.1k tokens, $0.02')
+  expect((await piCommand($, 'runs stop all')).text).toBe('No pi run is going.')
+
+  expect((await piCommand($, 'runs reset')).text).toBe('The spend totals are back at zero.')
+  expect((await piCommand($, 'runs list')).text).not.toContain('Spent')
+})
+
+test('the runs view draws each running agent with a Stop, and the spend so far', async ($, on) => {
+  engine(on)
+  mock.store(on, { spend: { 'openai/gpt-5.5': { runs: 3, tokens: 90_000, cost: 1.5 } } })
+  const bg = backgroundHooks(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('process.spawn', async function* (_, _e, next) {
+    yield { stream: 'stdout' as const, text: `${sessionHeader('s1')}\n${userMessage}\n${toolStart(1)}\n` }
+    await new Promise<void>(resolve => {
+      if (next.signal.aborted) resolve()
+      next.signal.addEventListener('abort', () => resolve())
+    })
+    return { value: { code: null, signal: 'SIGTERM' } }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'Long job', prompt: 'x', subagent_type: 'pi:agent', run_in_background: true } as never)
+  const { agentId } = ran.result as { agentId: string }
+  expect((await piCommand($, 'runs')).text).toBe('Opened the pi runs view.')
+
+  const ui = await $.ui.mount({
+    plugin: 'pi',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'pi-runs',
+    props: { title: 'pi runs', isFocused: true, bodyColumns: 120, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+  })
+  expect(await ui.find({ type: 'Text', text: /Running \(1\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: new RegExp(`${agentId}  pi:agent: Long job`) })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /openai\/gpt-5\.5: 3 runs, 90\.0k tokens, \$1\.50/ })).toBeDefined()
+  await ui.press({ key: `stop:${agentId}` })
+  await bg.noticed(1)
+  expect(bg.notices[0]).toContain('was stopped by the user (/pi runs stop)')
+  expect(await ui.find({ type: 'Text', text: /No pi run is going\./ })).toBeDefined()
+  await ui.unmount()
 })
 
 test('maxTurns stops the run and keeps the answer so far', async ($, on) => {

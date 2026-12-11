@@ -6,21 +6,26 @@ import {
   applyEvent,
   beginAttempt,
   buildArgv,
+  changeSummary,
   classifyEnd,
   continueHintFor,
   decideBackground,
   failureMessage,
   filterModels,
   findThread,
+  folderInCopy,
   hostExposesBackground,
   interruptedNotice,
+  isOverCostCap,
   isPiAgentId,
   isRetryable,
   joinQueued,
+  lineTotals,
   pruneThreads,
   quietMsOf,
   silenceLimit,
   taskNotification,
+  worktreeNote,
   isTransientError,
   lastStep,
   retryBudget,
@@ -547,4 +552,156 @@ test('messages that waited become one prompt; a run or a reply ends in a task no
 
   expect(taskNotification({ ...base, kind: 'run', error: 'boom' })).toContain('Background pi subagent pi-1 (reviewer: "Review") failed.')
   expect(taskNotification({ ...base, kind: 'reply', error: 'boom' })).toContain('failed while answering your message.')
+  expect(taskNotification({ ...base, kind: 'run', error: 'stopped by the user', isStopped: true })).toContain(
+    'Background pi subagent pi-1 (reviewer: "Review") was stopped.',
+  )
+})
+
+// ------------------------------------------------ what a run changed
+
+// The shapes pi 1.8 writes for its edit and write tools.
+const editCall = (id: string, path: string, patch?: string) => [
+  { type: 'tool_execution_start', toolCallId: id, toolName: 'edit', args: { path, edits: [{ oldText: 'a', newText: 'b' }] } },
+  {
+    type: 'tool_execution_end',
+    toolCallId: id,
+    toolName: 'edit',
+    result: patch === undefined ? { content: [{ type: 'text', text: 'Could not edit file' }], details: {} } : { content: [], details: { patch } },
+    isError: patch === undefined,
+  },
+]
+const writeCall = (id: string, path: string, content: string) => [
+  { type: 'tool_execution_start', toolCallId: id, toolName: 'write', args: { path, content } },
+  { type: 'tool_execution_end', toolCallId: id, toolName: 'write', result: { content: [] }, isError: false },
+]
+
+test('the files a run changed are read off pi’s own edit and write calls, with their line counts', async () => {
+  const tally = newTally()
+  expect(changeSummary(tally)).toBeUndefined()
+  const patch = '--- notes.txt\n+++ notes.txt\n@@ -1,2 +1,3 @@\n-hello world\n+goodbye world\n+and more\n changed\n'
+  const events = [
+    ...editCall('e1', 'notes.txt', patch),
+    ...editCall('e2', 'notes.txt', '--- notes.txt\n+++ notes.txt\n@@ -3 +3 @@\n-changed\n+done\n'),
+    ...writeCall('w1', 'docs/new.md', 'hi\nthere\n'),
+    // An edit pi reports as failed changed nothing.
+    ...editCall('e3', 'missing.txt'),
+  ]
+  for (const ev of events) applyEvent(tally, ev)
+  expect(tally.files).toEqual({
+    'notes.txt': { edits: 2, writes: 0, added: 3, removed: 2 },
+    'docs/new.md': { edits: 0, writes: 1, added: 2, removed: 0 },
+  })
+  expect(lineTotals(tally)).toEqual({ added: 5, removed: 2 })
+  expect(changeSummary(tally)).toBe(
+    '[pi bridge: the 2 files pi changed, from its own edit and write calls: notes.txt (2 edits, +3 −2); docs/new.md (written, +2 −0).]',
+  )
+
+  // What a command changed is not in pi's events, and the line says so.
+  applyEvent(tally, { type: 'tool_execution_start', toolCallId: 'b1', toolName: 'bash', args: { command: 'make fmt' } })
+  expect(changeSummary(tally)).toContain('Commands it ran through bash may have changed other files: those are not listed.')
+
+  const record = agentRecord({ agentId: 'pi-1', agentType: 'pi:agent', prompt: 'p', tally, durationMs: 1, worktree: { path: '/w', branch: 'b' } })
+  expect(record.toolStats.linesAdded).toBe(5)
+  expect(record.toolStats.linesRemoved).toBe(2)
+  expect(record.worktreePath).toBe('/w')
+  expect(record.worktreeBranch).toBe('b')
+
+  // A call that was cut off (the attempt was killed) is not counted in the next attempt.
+  applyEvent(tally, { type: 'tool_execution_start', toolCallId: 'w9', toolName: 'write', args: { path: 'half.txt', content: 'x' } })
+  beginAttempt(tally)
+  applyEvent(tally, { type: 'tool_execution_end', toolCallId: 'w9', toolName: 'write', result: {}, isError: false })
+  expect(tally.files['half.txt']).toBeUndefined()
+})
+
+test('a worktree’s note says where it is and what it holds, or that it was removed', async () => {
+  const kept = worktreeNote({
+    path: '/repo/.claude/worktrees/pi-1',
+    branch: 'worktree-pi-1',
+    revision: 'a26da91f1298a5ed60ae2b14d9b283f0b8ceb8e0',
+    changes: [
+      { path: 'notes.txt', state: 'modified' },
+      { path: 'added.txt', state: 'untracked' },
+    ],
+    unpublished: 1,
+    isRemoved: false,
+  })
+  expect(kept).toContain('not in your checkout: /repo/.claude/worktrees/pi-1 (branch worktree-pi-1), started from commit a26da91')
+  expect(kept).toContain('without any uncommitted changes of your checkout')
+  expect(kept).toContain('It holds 2 changed files (M notes.txt, ?? added.txt) and 1 commit of its own.')
+  expect(kept).toContain('merge worktree-pi-1')
+  expect(kept).toContain('to drop it, `git worktree remove --force` that folder')
+  // The folder is named once: it is long.
+  expect(kept.split('/repo/.claude/worktrees/pi-1').length).toBe(2)
+
+  expect(worktreeNote({ path: '/w', isRemoved: true })).toContain('left no changes there, so the worktree was removed')
+  expect(worktreeNote({ path: '/w', isRemoved: false, unknown: 'git was refused' })).toContain(
+    'What it holds could not be read (git was refused), so it is kept.',
+  )
+
+  // pi starts in the session's own folder, as the copy has it.
+  expect(folderInCopy('/copy', '/repo', '/repo')).toBe('/copy')
+  expect(folderInCopy('/copy', '/repo', '/repo/packages/api')).toBe('/copy/packages/api')
+  expect(folderInCopy('/copy', undefined, '/elsewhere')).toBe('/copy')
+})
+
+// ------------------------------------------------ spend, the cost cap and stops
+
+/** Dollars as whole millionths, so sums of floats compare exactly. */
+const micro = (usd: number | undefined) => Math.round((usd ?? 0) * 1e6)
+
+test('tokens and cost are counted by the model that spent them', async () => {
+  const tally = newTally()
+  const turn = (provider: string, model: string, cost: number) => ({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'x' }],
+      provider,
+      model,
+      usage: { input: 100, output: 10, cacheRead: 5, cacheWrite: 0, cost: { total: cost } },
+      stopReason: 'stop',
+    },
+  })
+  applyEvent(tally, turn('openrouter', 'qwen/qwen3-coder', 0.01))
+  applyEvent(tally, turn('openrouter', 'qwen/qwen3-coder', 0.02))
+  // The run moved to a fallback model, which then compacted.
+  applyEvent(tally, turn('openai', 'gpt-5.4-mini', 0.1))
+  applyEvent(tally, { type: 'compaction_end', result: { usage: { input: 1000, output: 0, cost: { total: 0.05 } } } })
+  expect(Object.keys(tally.byModel)).toEqual(['openrouter/qwen/qwen3-coder', 'openai/gpt-5.4-mini'])
+  expect(tally.byModel['openrouter/qwen/qwen3-coder']?.tokens).toBe(230)
+  expect(micro(tally.byModel['openrouter/qwen/qwen3-coder']?.cost)).toBe(30_000)
+  expect(tally.byModel['openai/gpt-5.4-mini']?.tokens).toBe(1115)
+  expect(micro(tally.byModel['openai/gpt-5.4-mini']?.cost)).toBe(150_000)
+  expect(micro(tally.cost)).toBe(180_000)
+})
+
+test('the cost cap is an option, off by default; a capped or stopped run says so and what to do', async () => {
+  expect(readOptions({}).costCapUsd).toBeUndefined()
+  expect(readOptions({ maxRunCostUsd: 0 }).costCapUsd).toBeUndefined()
+  expect(readOptions({ maxRunCostUsd: '0.5' }).costCapUsd).toBe(0.5)
+  expect(isOverCostCap({ cost: 0.49 }, 0.5)).toBe(false)
+  expect(isOverCostCap({ cost: 0.5 }, 0.5)).toBe(true)
+  expect(isOverCostCap({ cost: 99 }, undefined)).toBe(false)
+
+  const tally = newTally()
+  tally.cost = 0.62
+  tally.finalText = 'Halfway there.'
+  // The cap and a stop from /pi runs are told apart from Esc, which also aborts.
+  expect(classifyEnd({ aborted: true, costCapUsd: 0.5, tally })).toEqual({ kind: 'cost', capUsd: 0.5 })
+  expect(classifyEnd({ aborted: true, stopped: true, tally })).toEqual({ kind: 'stopped' })
+  expect(classifyEnd({ aborted: true, tally })).toEqual({ kind: 'user' })
+  expect(isRetryable({ kind: 'cost', capUsd: 0.5 })).toBe(false)
+  expect(isRetryable({ kind: 'stopped' })).toBe(false)
+
+  const limits = { idleMs: 180_000, wallMs: 1_800_000, stallMs: 90_000 }
+  const base = { agentType: 'pi:agent', model: 'openai/gpt-5.5', elapsedMs: 60_000, limits, tally, stderr: '' }
+  const capped = failureMessage({ ...base, cause: { kind: 'cost', capUsd: 0.5 }, notes: ['[pi bridge: the file pi changed: a.ts]'] })
+  expect(capped).toContain('stopped pi:agent on openai/gpt-5.5 at its cost cap: it had spent $0.62 of the $0.50 a run may cost, after 1m 0s')
+  expect(capped).toContain('maxRunCostUsd')
+  expect(capped).toContain('[pi bridge: the file pi changed: a.ts]')
+
+  const stopped = failureMessage({ ...base, cause: { kind: 'stopped' }, continueHint: continueHintFor('pi-1') })
+  expect(stopped).toContain('was stopped by the user (/pi runs stop) after 1m 0s')
+  expect(stopped).toContain('What the agent had written so far:\nHalfway there.')
+  expect(stopped).toContain('Its work so far is kept')
 })
