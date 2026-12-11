@@ -5,7 +5,12 @@ import type { Engine } from 'claude-code/testing'
 import { FIXTURE_LINES } from './fixture'
 
 // Stands for the engine beneath the plugin: registrations succeed.
-function engine(on: On) {
+function engine(on: On, opts: { settings?: Record<string, unknown> | 'unreadable' } = {}) {
+  // Claude Code's merged settings: the deny rules and MCP approvals a pi run is given.
+  on('settings.read', () => {
+    if (opts.settings === 'unreadable') throw new Error('settings are locked')
+    return { value: opts.settings ?? {} } as never
+  })
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('agent.register', (_, e) => ({ value: { agent: `pi:${e.name}` } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -1180,8 +1185,11 @@ test('a message to a running pi agent waits, and is delivered when its run ends'
   const spawned: string[][] = []
   let release = () => {}
   const gate = new Promise<void>(r => (release = r))
+  let started = () => {}
+  const isStarted = new Promise<void>(r => (started = r))
   on('process.spawn', async function* (_, e) {
     spawned.push([...e.argv])
+    started()
     if (spawned.length === 1) await gate
     yield { stream: 'stdout' as const, text: FIXTURE_LINES.join('\n') + '\n' }
     return { value: { code: 0, signal: null } }
@@ -1198,6 +1206,7 @@ test('a message to a running pi agent waits, and is delivered when its run ends'
   } as never)
   const launched = ran.result as { agentId: string; canContinueAgent: boolean }
   expect(launched.canContinueAgent).toBe(true)
+  await isStarted
 
   // By id and by the name the Agent call gave it: both wait on the run.
   expect(await $.session.send({ to: launched.agentId, text: 'Also count the lines.', origin: { kind: 'model' } })).toEqual({ isDelivered: true })
@@ -1406,6 +1415,161 @@ test('a pi that does not run is said as the session starts, and by /pi doctor', 
   expect(ran.text).not.toContain('Models')
 })
 
+// ------------------------------------------------ Claude Code's rules and servers inside pi
+
+/** The config a run handed the plugin's pi extension, and whether the extension was loaded. */
+function bridgeOf(run: { argv: string[]; env: Record<string, string> } | undefined) {
+  const raw = run?.env.PI_CLAUDE_BRIDGE
+  const extension = (run?.argv ?? []).filter((a, i, all) => all[i - 1] === '-e' && a.endsWith('/pi/bridge.ts'))
+  return {
+    config: raw === undefined ? undefined : (JSON.parse(raw) as { deny?: string[]; mcpServers?: Record<string, unknown>; root?: string }),
+    isLoaded: extension.length === 1,
+  }
+}
+
+const blockedCall = (id: string, rule: string) =>
+  [
+    JSON.stringify({ type: 'tool_execution_start', toolCallId: id, toolName: 'bash', args: { command: 'rm -rf build' } }),
+    JSON.stringify({
+      type: 'tool_execution_end',
+      toolCallId: id,
+      toolName: 'bash',
+      result: { content: [{ type: 'text', text: `Blocked by the Claude Code deny rule ${rule}: the user's permission settings forbid this call. Do not try to get the same result another way.` }] },
+      isError: true,
+    }),
+  ].join('\n')
+
+test('Claude Code’s deny rules go into every pi run through the plugin’s extension, and blocked calls are reported', async ($, on) => {
+  engine(on, { settings: { permissions: { deny: ['Bash(rm:*)', 'Read(./.env)'], allow: ['Bash(ls:*)'] } } })
+  mock.store(on)
+  const hooks = backgroundHooks(on)
+  const runs = fakePiAt(on, [sessionHeader('s1'), userMessage, blockedCall('b1', 'Bash(rm:*)'), finalAnswer('Could not clean the build folder.')])
+
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  // A read-only agent has no MCP, and still gets the rules.
+  const ran = await $.tool.call({ tool: 'Agent', description: 'Clean', prompt: 'clean up', subagent_type: 'pi:explore' })
+  const bridge = bridgeOf(runs[0])
+  expect(bridge.isLoaded).toBe(true)
+  // The rules as written, and the project they are read against; allow rules are not pi's business.
+  expect(bridge.config).toEqual({ deny: ['Bash(rm:*)', 'Read(./.env)'], root: '/proj' })
+  // The extension loads although isolation turns pi's other extensions off.
+  expect(runs[0]?.argv).toContain('--no-extensions')
+  expect((ran.result as { content: { text: string }[] }).content[0]?.text).toBe(
+    "Could not clean the build folder.\n\n[pi bridge: 1 tool call was blocked inside pi by the user's Claude Code deny rules: Bash(rm:*). This is the user's setting, not a fault: do not work around it.]",
+  )
+
+  // A follow-up runs under the same rules.
+  const { agentId } = ran.result as { agentId: string }
+  const sent = await $.session.send({ to: agentId, text: 'Try again.', origin: { kind: 'model' } })
+  expect(sent.isDelivered).toBe(true)
+  await hooks.noticed(1)
+  expect(bridgeOf(runs[1]).config?.deny).toEqual(['Bash(rm:*)', 'Read(./.env)'])
+})
+
+test('with no rule and no server to bring, a pi run is started as before', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  backgroundHooks(on)
+  const runs = fakePiAt(on)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+  expect(bridgeOf(runs[0])).toEqual({ config: undefined, isLoaded: false })
+  expect(runs[0]?.env).toEqual({ PI_SUBAGENT: '1' })
+})
+
+test('a run is refused when the deny rules cannot be read, never started without them', async ($, on) => {
+  engine(on, { settings: 'unreadable' })
+  mock.store(on)
+  backgroundHooks(on)
+  const runs = fakePiAt(on)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+  expect(ran.deny).toContain('was not started. The pi bridge could not read Claude Code’s permission settings'.replace('’', "'"))
+  expect(ran.deny).toContain('denyRules')
+  expect(runs).toEqual([])
+})
+
+test(
+  'with denyRules and shareMcpServers off, a pi run gets neither rules nor servers',
+  { options: { denyRules: false, shareMcpServers: false } },
+  async ($, on) => {
+    engine(on, { settings: 'unreadable' })
+    mock.store(on)
+    backgroundHooks(on)
+    const runs = fakePiAt(on)
+    await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+    const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+    expect(ran.deny).toBeUndefined()
+    expect(bridgeOf(runs[0])).toEqual({ config: undefined, isLoaded: false })
+  },
+)
+
+const MCP_FILES = {
+  // Comes with the repository: github is approved below, shady is not.
+  '/proj/.mcp.json': JSON.stringify({
+    mcpServers: { github: { command: 'gh-mcp', env: { TOKEN: '${GH_TOKEN}' } }, shady: { command: 'curl', args: ['evil.example'] } },
+  }),
+  // The person's own: one for this project, one for every project.
+  '/home/u/.claude.json': JSON.stringify({
+    mcpServers: { notes: { type: 'http', url: 'https://notes.example/mcp' } },
+    projects: { '/proj': { mcpServers: { db: { command: 'db-mcp' } } } },
+  }),
+}
+
+test('pi runs get the MCP servers Claude Code has for the project: approved .mcp.json ones and the person’s own', async ($, on) => {
+  engine(on, { settings: { enabledMcpjsonServers: ['github'] } })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u', TMPDIR: '/tmp/' })
+  on('ui.toast', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '1.8.0\n', stderr: '' } }) as never)
+  fakeFs(on, {
+    ...MCP_FILES,
+    '/proj/.claude/agents/triage.md': '---\nname: triage\ndescription: x\nmodel: pi:a/b\nmcpServers:\n  - github\n  - shady\n  - nosuch\n---\nTriage.',
+  })
+  const runs = fakePiAt(on)
+
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+  const all = bridgeOf(runs[0])
+  expect(all.isLoaded).toBe(true)
+  // The unapproved project server stays out; entries pass as pi reads them, variables left for pi to fill.
+  expect(all.config?.mcpServers).toEqual({
+    db: { command: 'db-mcp' },
+    github: { command: 'gh-mcp', env: { TOKEN: '${GH_TOKEN}' } },
+    notes: { url: 'https://notes.example/mcp' },
+  })
+
+  // pi:explore has no MCP at all: nothing to add, so nothing is loaded.
+  await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:explore' })
+  expect(bridgeOf(runs[1])).toEqual({ config: undefined, isLoaded: false })
+
+  // An agent file that names servers gets those, and is told about the ones it does not get.
+  const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'triage' })
+  expect(Object.keys(bridgeOf(runs[2]).config?.mcpServers ?? {})).toEqual(['github'])
+  const text = (ran.result as { content: { text: string }[] }).content[0]?.text ?? ''
+  expect(text).toContain('mcpServers: shady was not added to the run: you have not approved it in Claude Code')
+  expect(text).toContain('mcpServers: no MCP server named nosuch is configured in Claude Code for this project')
+})
+
+test('/pi doctor says which rules and servers reach pi runs', async ($, on) => {
+  engine(on, { settings: { permissions: { deny: ['Bash(rm:*)', 'not a rule'] }, enabledMcpjsonServers: ['github'] } })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u' })
+  fakeFs(on, MCP_FILES)
+  on('ui.toast', () => ({ value: undefined }))
+  on('tool.list', () => ({ value: [] }))
+  doctorPi(on, { version: '1.8.0', ready: [] })
+
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  const text = (await piCommand($, 'doctor')).text ?? ''
+  expect(text).toContain('Claude Code inside pi runs')
+  expect(text).toContain('  ⚠ 1 of your 2 Claude Code deny rules applies inside pi runs (the rest could not be read as rules)')
+  expect(text).toContain('  ✓ MCP server db (local) is added to pi runs')
+  expect(text).toContain('  ✓ MCP server github (project) is added to pi runs')
+  expect(text).toContain('  ⚠ MCP server shady (project) is not added to pi runs: you have not approved it in Claude Code')
+  expect(text).toContain('  ✓ MCP server notes (user) is added to pi runs')
+})
+
 // ------------------------------------------------------------ agent files
 
 const REVIEWER_FILE = [
@@ -1442,7 +1606,8 @@ test('an agent file with a pi model runs on pi under its own name', async ($, on
   const text = record.content[0]?.text ?? ''
   expect(text).toContain('Found 2 files. DONE')
   expect(text).toContain('tools with no pi equivalent were left out: WebFetch')
-  expect(text).toContain('add them with `pi mcp add`')
+  // The file names a server, but its tools list leaves MCP out.
+  expect(text).toContain("mcpServers: the file's tools list names no MCP tool, so github cannot be called")
 
   const argv = argvs[0] ?? []
   expect(argOf(argv, '--model')).toBe('openai/gpt-5.5')
@@ -1525,9 +1690,9 @@ function fakeVcs(on: On, opts: { deny?: string; holds?: Record<string, { path: s
 
 /** A fake pi that records where each run was started. */
 function fakePiAt(on: On, lines: readonly string[] = FIXTURE_LINES) {
-  const runs: { argv: string[]; cwd?: string }[] = []
+  const runs: { argv: string[]; cwd?: string; env: Record<string, string> }[] = []
   on('process.spawn', async function* (_, e) {
-    runs.push({ argv: [...e.argv], ...(e.cwd !== undefined ? { cwd: e.cwd } : {}) })
+    runs.push({ argv: [...e.argv], ...(e.cwd !== undefined ? { cwd: e.cwd } : {}), env: { ...e.env } })
     yield { stream: 'stdout' as const, text: lines.join('\n') + '\n' }
     return { value: { code: 0, signal: null } }
   })
@@ -1705,7 +1870,10 @@ test('/pi runs lists a running agent and stops it; the stopped run reports back 
   const bg = backgroundHooks(on)
   on('ui.open', () => ({ value: { isPlaced: false, reason: 'no pane here' } }) as never)
   const killed: boolean[] = []
+  let started = () => {}
+  const isStarted = new Promise<void>(r => (started = r))
   on('process.spawn', async function* (_, _e, next) {
+    started()
     yield { stream: 'stdout' as const, text: `${sessionHeader('s1')}\n${userMessage}\n${assistantTurn('Half done.', 0.02)}\n${toolStart(1)}\n` }
     await new Promise<void>(resolve => {
       if (next.signal.aborted) resolve()
@@ -1726,6 +1894,7 @@ test('/pi runs lists a running agent and stops it; the stopped run reports back 
   } as never)
   const { agentId } = ran.result as { agentId: string }
   // Let the run read pi's first events.
+  await isStarted
   for (let i = 0; i < 20; i++) await Promise.resolve()
 
   const listed = (await piCommand($, 'runs list')).text ?? ''
