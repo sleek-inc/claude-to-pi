@@ -2,6 +2,14 @@
 
 A Claude Code plugin that runs subagents on [pi](https://github.com/badlogic/pi-mono), the multi-provider coding agent, so Claude can hand work to OpenAI, OpenRouter, or any other provider/model pi supports. It works through the normal `Agent` tool: pi subagents show up in Claude's agent list, run with a live progress row in the transcript, and return through the standard subagent hand-back.
 
+What a pi subagent can do, beyond running:
+
+- **Take follow-ups.** Claude continues a pi agent with `SendMessage`, and a run you interrupt with Esc keeps its work ([Following up](#following-up)).
+- **Work in a copy.** `isolation: "worktree"` gives each agent a git worktree of its own, so several models can try the same task side by side ([Isolated runs](#isolated-runs)).
+- **Show what it changed and cost.** Reports end with the files pi actually changed, and `/pi runs` lists runs, stops them and totals spend per model, with an optional cost cap ([What a run changed](#what-a-run-changed), [Runs, cost and stopping](#runs-cost-and-stopping)).
+- **Respect your Claude Code setup.** Your permission `deny` rules apply inside pi, and pi gets the project's MCP servers ([Claude Code's rules and servers inside pi](#claude-codes-rules-and-servers-inside-pi)).
+- **Recover and explain.** Stalled providers are retried without losing work, and `/pi doctor` checks the whole setup ([Stalled providers](#stalled-providers-openrouter), [Choosing providers and models](#choosing-providers-and-models)).
+
 Any Claude Code agent file can run on pi: give it a pi model.
 
 ```markdown
@@ -38,7 +46,7 @@ Claude picks one of these agent types:
 
 | Agent type | What it does |
 | --- | --- |
-| `pi:agent` | General-purpose: reads, runs commands, edits files (pi's full tool set, and pi's MCP servers). |
+| `pi:agent` | General-purpose: reads, runs commands, edits files (pi's full tool set, with pi's MCP servers and the ones Claude Code has for the project). |
 | `pi:explore` | Read-only: `read`, `grep`, `find`, `ls`. |
 | `<name>` | Any agent file whose `model` is `pi:<provider>/<model>[:thinking]` (see below). |
 
@@ -260,10 +268,10 @@ The plugin is a Claude Code hooks module (`hooks/register.tsx`). The pure logic 
 
 1. **Agent types.** `$.agent.register` declares `pi:agent` and `pi:explore`, so they appear in Claude's agent listing like built-in agent types. Agent files are Claude Code's own: it lists them itself.
 2. **Dispatch.** A `tool.call` hook on `Agent` handles every `pi:*` call and every call whose agent file has a `pi:` model. It finds that file the way Claude Code does (the project's folders closest first, then `~/.claude/agents/`, with `agent.offer` telling it which scope the listed agent came from), maps its fields onto pi's flags, and decides foreground or background (the `background` option). It then runs `pi --print --mode json --session-dir <temp> …` through `$.process.spawn` and folds pi's JSON event stream into a run tally (tool calls, tokens, cost, the final message). An `agent.spawn` hook refuses pi agents started any other way.
-3. **Result.** A foreground run returns a real `Agent` `completed` record (`resolvedModel: "pi:<provider>/<model>"`, token usage, tool stats, `canContinueAgent`), so Claude Code treats the report like any other subagent's. A background run returns `async_launched` with an `outputFile` at once, writes progress to that file every few seconds, and submits a `<task-notification>` with the final report (or the error) when pi ends.
+3. **Result.** A foreground run returns a real `Agent` `completed` record (`resolvedModel: "pi:<provider>/<model>"`, token usage, tool stats with the lines added and removed, `canContinueAgent`, and `worktreePath` for an isolated run), so Claude Code treats the report like any other subagent's. The report ends with the bridge's own notes: the files pi's `edit` and `write` events show it changed, calls a deny rule blocked, and anything a retry or an agent-file field needs saying. A background run returns `async_launched` with an `outputFile` at once, writes progress to that file every few seconds, and submits a `<task-notification>` with the final report (or the error) when pi ends.
 4. **Live row.** A `ui.render` hook on the `Agent` tool row draws pi's tool calls, tokens, cost and elapsed time while a foreground run is in progress. The row redraws at least once a second even when pi prints nothing (a long model turn with no tool calls), so the elapsed time keeps ticking. Once the run finishes, the native row takes over.
 5. **Watchdogs.** On the same one-second beat the bridge checks three limits: no pi JSON event while pi waits on the model for `stallTimeoutSec` (default 90 s), no event while a pi tool runs for `idleTimeoutSec` (default 180 s), and a wall-clock cap of `maxRunMinutes` (default 30 min). A stall, or a transient provider error, is retried by forking the run's pi session (see [Stalled providers](#stalled-providers-openrouter)). Anything else, or a stall that outlasts the retries, kills pi and returns an error with the model, the elapsed time, the partial tally, the last tool step, the earlier attempts and the last 5 lines of pi's stderr. A stuck run never just hangs.
-6. **Errors.** The error says which way the run ended: interrupted by the user (Esc), stopped by a watchdog (stall, idle or wall-clock), a provider/model error from pi (unknown model, 4xx, rate limits), a bad pi exit, or pi not starting at all. Each comes with a hint on what to do next.
+6. **Errors.** The error says which way the run ended: interrupted by the user (Esc), stopped from `/pi runs`, stopped at the cost cap, stopped by a watchdog (stall, idle or wall-clock), a provider/model error from pi (unknown model, 4xx, rate limits), a bad pi exit, pi not starting at all, or refused before it started because the deny rules could not be read. Each comes with a hint on what to do next, and with how to continue the agent when its session was kept.
 7. **Esc** interrupts a foreground run and kills the pi process. The run's session is kept, and a `prompt.submit` hook attaches what the agent had done to your next prompt as context for Claude.
 8. **Worktrees.** For an isolated run the plugin asks the engine for a worktree (`$.vcs.isolate`), starts pi in it, reads what it holds when the run ends (`$.vcs.status`), and hands a clean one back (`$.vcs.release`).
 9. **Stops and the cost cap.** Each run carries an abort signal that `/pi runs stop` fires. The cost cap is checked as each model turn starts, from the costs pi has reported.
@@ -296,7 +304,7 @@ claude plugin test .
 
 Tests live in `tests/`. `tests/pi.test.ts` covers the pure logic: stream, argv, options, the background decision, watchdogs and failure messages. `tests/agents.test.ts` covers agent files: frontmatter, the field and tool mapping, which file wins, and the files `/pi profile` writes. `tests/doctor.test.ts` covers the checks behind `/pi doctor`, `tests/runs.test.ts` the runs list and the spend totals, `tests/rules.test.ts` the deny rules and the pi extension, and `tests/mcp.test.ts` which MCP servers a run gets. `tests/register.test.tsx` drives the hooks against the engine's test kit, with fake `pi` processes behind `process.spawn` on a mocked clock (slow, silent, hung, stalled-then-resumed, failing-over, compacting and parallel runs, follow-ups and queued messages, isolated, capped and stopped runs) and agent files in an in-memory file system.
 
-CI runs both commands on every push and pull request. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+CI runs both commands on every pull request and on every push to main. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
