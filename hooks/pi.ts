@@ -163,6 +163,12 @@ export function buildArgv(opts: {
 
 type Json = Record<string, unknown>
 
+/** What pi's own calls did to one file: how many edits and whole writes, and the lines they added and removed. */
+export type FileChange = { edits: number; writes: number; added: number; removed: number }
+
+/** What one model spent in a run. */
+export type ModelSpend = { tokens: number; cost: number }
+
 /** Everything one run accumulates from pi's JSON lines. */
 export type RunTally = {
   steps: PiStep[]
@@ -180,6 +186,12 @@ export type RunTally = {
   error?: string
   isSettled: boolean
   stats: { read: number; search: number; bash: number; edit: number; other: number }
+  /** The files pi's own edit and write calls changed, by the path pi gave. */
+  files: Record<string, FileChange>
+  /** Edit and write calls started and not yet ended, by tool call id. */
+  writing: Record<string, { tool: string; path: string; lines: number }>
+  /** Tokens and cost by the model that spent them, over every attempt. */
+  byModel: Record<string, ModelSpend>
   /** Tool calls started and not yet ended in this attempt: pi is running a tool, not waiting on the model. */
   openTools: string[]
   /** The pi session this attempt writes, from pi's `session` header. */
@@ -216,6 +228,9 @@ export function newTally(): RunTally {
     tail: '',
     isSettled: false,
     stats: { read: 0, search: 0, bash: 0, edit: 0, other: 0 },
+    files: {},
+    writing: {},
+    byModel: {},
     openTools: [],
     sawMessage: false,
     turns: 0,
@@ -249,6 +264,7 @@ export function beginAttempt(tally: RunTally): RunTally {
   tally.activity = undefined
   tally.isCompacting = false
   tally.draft = ''
+  tally.writing = {}
   return tally
 }
 
@@ -289,13 +305,135 @@ function textOf(content: unknown): string {
 /** How much of a streamed message the tally keeps, for a run that is cut off. */
 const DRAFT_MAX = 20_000
 
+/** Adds one request's usage to the run, and to the model the run is on now. */
 function addUsage(tally: RunTally, raw: unknown): void {
   const usage = (raw ?? {}) as Json
-  tally.input += Number(usage.input ?? 0)
-  tally.output += Number(usage.output ?? 0)
-  tally.cacheRead += Number(usage.cacheRead ?? 0)
-  tally.cacheWrite += Number(usage.cacheWrite ?? 0)
-  tally.cost += Number(((usage.cost ?? {}) as Json).total ?? 0)
+  const tokens = ['input', 'output', 'cacheRead', 'cacheWrite'].map(k => Number(usage[k] ?? 0))
+  const cost = Number(((usage.cost ?? {}) as Json).total ?? 0)
+  tally.input += tokens[0] ?? 0
+  tally.output += tokens[1] ?? 0
+  tally.cacheRead += tokens[2] ?? 0
+  tally.cacheWrite += tokens[3] ?? 0
+  tally.cost += cost
+  const model = tally.models[tally.models.length - 1]
+  if (model === undefined) return
+  const spent = tally.byModel[model] ?? { tokens: 0, cost: 0 }
+  tally.byModel[model] = { tokens: spent.tokens + tokens.reduce((a, b) => a + b, 0), cost: spent.cost + cost }
+}
+
+function lineCount(text: string): number {
+  if (text === '') return 0
+  return text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+}
+
+/** Counts a finished edit or write: an edit by the patch pi reports, a write by the lines it wrote. */
+function recordWrite(tally: RunTally, call: { tool: string; path: string; lines: number }, result: unknown): void {
+  const was = tally.files[call.path] ?? { edits: 0, writes: 0, added: 0, removed: 0 }
+  if (call.tool === 'write') {
+    tally.files[call.path] = { ...was, writes: was.writes + 1, added: was.added + call.lines }
+    return
+  }
+  const patch = str((((result ?? {}) as Json).details as Json | undefined)?.patch)
+  let added = 0
+  let removed = 0
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) added++
+    else if (line.startsWith('-') && !line.startsWith('---')) removed++
+  }
+  tally.files[call.path] = { ...was, edits: was.edits + 1, added: was.added + added, removed: was.removed + removed }
+}
+
+/** How many files a report lists by name before it counts the rest. */
+const FILES_LISTED = 20
+
+/**
+ * The line a report ends with on the files pi changed, taken from the edit and
+ * write calls pi reported as done, not from what the model says it did.
+ * Undefined when it made none. Commands pi ran can change files too, and those
+ * are not in pi's events: the line says so when it ran any.
+ */
+export function changeSummary(tally: Pick<RunTally, 'files' | 'stats'>): string | undefined {
+  const paths = Object.keys(tally.files)
+  if (paths.length === 0) return undefined
+  const one = (path: string) => {
+    const f = tally.files[path] ?? { edits: 0, writes: 0, added: 0, removed: 0 }
+    const how = [
+      f.writes > 0 ? (f.writes === 1 ? 'written' : `written ${f.writes} times`) : '',
+      f.edits > 0 ? `${f.edits} edit${f.edits === 1 ? '' : 's'}` : '',
+    ].filter(x => x !== '')
+    return `${path} (${how.join(', ')}, +${f.added} −${f.removed})`
+  }
+  const listed = paths.slice(0, FILES_LISTED).map(one)
+  const more = paths.length > FILES_LISTED ? `, and ${paths.length - FILES_LISTED} more` : ''
+  const bash =
+    tally.stats.bash > 0 ? ' Commands it ran through bash may have changed other files: those are not listed.' : ''
+  return `[pi bridge: ${paths.length === 1 ? 'the file' : `the ${paths.length} files`} pi changed, from its own edit and write calls: ${listed.join('; ')}${more}.${bash}]`
+}
+
+const STATE_MARK: Record<string, string> = { modified: 'M', added: 'A', deleted: 'D', untracked: '??', conflict: 'U' }
+
+/**
+ * The line a report ends with when the run worked in a worktree of its own:
+ * where it is and what it holds, read from the working copy itself (so it
+ * covers what commands changed too), or that it was removed for holding nothing.
+ */
+export function worktreeNote(opts: {
+  path: string
+  branch?: string
+  revision?: string
+  /** What the copy holds; undefined when it could not be read. */
+  changes?: readonly { path: string; state: string }[]
+  /** Commits made in the copy. */
+  unpublished?: number
+  /** Whether the copy held nothing and was removed. */
+  isRemoved: boolean
+  /** Why the copy could not be read. */
+  unknown?: string
+}): string {
+  if (opts.isRemoved) {
+    return '[pi bridge: the run worked in a git worktree of its own and left no changes there, so the worktree was removed. Nothing in your checkout changed.]'
+  }
+  const where = `${opts.path}${opts.branch !== undefined ? ` (branch ${opts.branch})` : ''}`
+  const from =
+    opts.revision !== undefined
+      ? `, started from commit ${opts.revision.slice(0, 7)}, so without any uncommitted changes of your checkout`
+      : ''
+  const head = `[pi bridge: the run worked in a git worktree of its own, not in your checkout: ${where}${from}.`
+  const next = `Review it with \`git -C ${opts.path} status\` and \`git -C ${opts.path} diff\`. To take the work, commit it there and merge${opts.branch !== undefined ? ` ${opts.branch}` : ' its branch'}; to drop it, \`git worktree remove --force ${opts.path}\`.]`
+  if (opts.changes === undefined) {
+    return `${head} What it holds could not be read${opts.unknown !== undefined ? ` (${opts.unknown})` : ''}, so it is kept. ${next}`
+  }
+  const commits = opts.unpublished ?? 0
+  const listed = opts.changes.slice(0, FILES_LISTED).map(c => `${STATE_MARK[c.state] ?? c.state} ${c.path}`)
+  const more = opts.changes.length > FILES_LISTED ? `, and ${opts.changes.length - FILES_LISTED} more` : ''
+  const holds = [
+    opts.changes.length > 0
+      ? `${opts.changes.length} changed file${opts.changes.length === 1 ? '' : 's'} (${listed.join(', ')}${more})`
+      : '',
+    commits > 0 ? `${commits} commit${commits === 1 ? '' : 's'} of its own` : '',
+  ].filter(x => x !== '')
+  return `${head} It holds ${holds.join(' and ')}. Nothing in your checkout changed. ${next}`
+}
+
+/**
+ * The folder in a worktree that stands for the session's folder: the same
+ * path under the copy when the session is in a subfolder of the repository.
+ */
+export function folderInCopy(copy: string, root: string | undefined, cwd: string): string {
+  const base = root?.replace(/\/+$/, '')
+  if (base === undefined || base === '' || !cwd.startsWith(`${base}/`)) return copy
+  return `${copy}/${cwd.slice(base.length + 1)}`
+}
+
+/** The lines pi's edit and write calls added and removed, over every file. */
+export function lineTotals(tally: Pick<RunTally, 'files'>): { added: number; removed: number } {
+  let added = 0
+  let removed = 0
+  for (const f of Object.values(tally.files)) {
+    added += f.added
+    removed += f.removed
+  }
+  return { added, removed }
 }
 
 function attemptOf(event: Json): string {
@@ -339,6 +477,11 @@ export function applyEvent(tally: RunTally, event: Json): RunTally {
       tally.toolCount++
       if (!tally.toolsUsed.includes(tool)) tally.toolsUsed.push(tool)
       countStat(tally, tool)
+      if (tool === 'edit' || tool === 'write') {
+        const args = (event.args ?? {}) as Json
+        const path = str(args.path) || str(args.file_path)
+        if (path !== '') tally.writing[str(event.toolCallId)] = { tool, path, lines: lineCount(str(args.content)) }
+      }
       break
     }
     case 'tool_execution_end': {
@@ -348,6 +491,12 @@ export function applyEvent(tally: RunTally, event: Json): RunTally {
       if (step !== undefined) {
         step.isDone = true
         step.isError = event.isError === true
+      }
+      // Only a call pi reports as done changed the file.
+      const wrote = tally.writing[str(event.toolCallId)]
+      if (wrote !== undefined) {
+        delete tally.writing[str(event.toolCallId)]
+        if (event.isError !== true) recordWrite(tally, wrote, event.result)
       }
       break
     }
@@ -368,9 +517,9 @@ export function applyEvent(tally: RunTally, event: Json): RunTally {
       if (msg?.role !== 'assistant') break
       // The message is whole now: what it said is the answer so far, not a draft.
       tally.draft = ''
-      addUsage(tally, msg.usage)
       const model = `${str(msg.provider)}/${str(msg.model)}`
       if (model !== '/' && !tally.models.includes(model)) tally.models.push(model)
+      addUsage(tally, msg.usage)
       const text = textOf(msg.content)
       if (text.trim() !== '') tally.finalText = text
       if (msg.stopReason === 'error' || msg.stopReason === 'aborted') {
@@ -465,6 +614,8 @@ export function agentRecord(opts: {
   note?: string
   /** Whether the run's pi session is kept, so a SendMessage to `agentId` continues it. */
   canContinue?: boolean
+  /** The worktree the run worked in, when it holds work and was kept. */
+  worktree?: { path: string; branch?: string }
 }) {
   const { agentId, agentType, prompt, tally, durationMs, note } = opts
   const model = tally.models[tally.models.length - 1]
@@ -474,6 +625,9 @@ export function agentRecord(opts: {
   return {
     status: 'completed' as const,
     canContinueAgent: opts.canContinue === true,
+    ...(opts.worktree !== undefined
+      ? { worktreePath: opts.worktree.path, ...(opts.worktree.branch !== undefined ? { worktreeBranch: opts.worktree.branch } : {}) }
+      : {}),
     agentId,
     agentType,
     prompt,
@@ -497,8 +651,8 @@ export function agentRecord(opts: {
       searchCount: tally.stats.search,
       bashCount: tally.stats.bash,
       editFileCount: tally.stats.edit,
-      linesAdded: 0,
-      linesRemoved: 0,
+      linesAdded: lineTotals(tally).added,
+      linesRemoved: lineTotals(tally).removed,
       otherToolCount: tally.stats.other,
     },
   }
@@ -557,6 +711,8 @@ export type PluginSettings = {
   limits: RunLimits
   /** How many times a stalled run is resumed in a fresh pi session before it fails. */
   retries: number
+  /** What one run may cost in US dollars before it is stopped; undefined: no cap. */
+  costCapUsd?: number
 }
 
 function positive(v: unknown, fallback: number): number {
@@ -583,7 +739,13 @@ export function readOptions(options: Readonly<Record<string, unknown>>): PluginS
       stallMs: positive(options.stallTimeoutSec, DEFAULT_STALL_TIMEOUT_SEC) * 1000,
     },
     retries: count(options.stallRetries, DEFAULT_STALL_RETRIES),
+    ...(positive(options.maxRunCostUsd, 0) > 0 ? { costCapUsd: positive(options.maxRunCostUsd, 0) } : {}),
   }
+}
+
+/** Whether a run has spent its cost cap. pi reports cost per finished model turn, so a run stops within one turn of it. */
+export function isOverCostCap(tally: Pick<RunTally, 'cost'>, capUsd: number | undefined): boolean {
+  return capUsd !== undefined && capUsd > 0 && tally.cost >= capUsd
 }
 
 /**
@@ -769,13 +931,22 @@ export type FailureCause =
   | { kind: 'provider'; message: string }
   | { kind: 'exit'; code: number | null; signal: string | null }
   | { kind: 'spawn'; message: string }
+  /** The person stopped it from `/pi runs`. */
+  | { kind: 'stopped' }
+  /** It reached the cost cap (US dollars) and was stopped there. */
+  | { kind: 'cost'; capUsd: number }
 
 /**
- * Classifies how a run ended: a watchdog kill and the person's Esc come
- * first (both abort pi), then pi's own error, then a bad exit.
+ * Classifies how a run ended: a watchdog kill, the cost cap, a stop from
+ * `/pi runs` and the person's Esc come first (all of them end pi), then pi's
+ * own error, then a bad exit.
  */
 export function classifyEnd(opts: {
   watchdog?: WatchdogKind
+  /** The cost cap the run reached, when that is what ended it. */
+  costCapUsd?: number
+  /** Whether `/pi runs stop` ended it. */
+  stopped?: boolean
   aborted: boolean
   spawnError?: string
   tally: RunTally
@@ -783,6 +954,8 @@ export function classifyEnd(opts: {
 }): FailureCause | undefined {
   const { watchdog, aborted, spawnError, tally, exit } = opts
   if (watchdog !== undefined) return { kind: 'watchdog', watchdog }
+  if (opts.costCapUsd !== undefined) return { kind: 'cost', capUsd: opts.costCapUsd }
+  if (opts.stopped === true) return { kind: 'stopped' }
   if (aborted) return { kind: 'user' }
   if (spawnError !== undefined) return { kind: 'spawn', message: spawnError }
   if (tally.error !== undefined) return { kind: 'provider', message: tally.error }
@@ -810,6 +983,8 @@ export function failureMessage(opts: {
   resumeHint?: string
   /** How the model continues the run (a SendMessage to its id), when its pi session was kept. */
   continueHint?: string
+  /** Lines from the bridge on what the run left behind: the files it changed, its worktree. */
+  notes?: readonly string[]
 }): string {
   const { cause, agentType, model, elapsedMs, limits, tally } = opts
   const tries = (opts.history?.length ?? 0) + 1
@@ -851,6 +1026,18 @@ export function failureMessage(opts: {
       head = `pi subagent ${who} exited ${cause.signal !== null ? `on ${cause.signal}` : `with code ${String(cause.code)}`} after ${ran} without a final answer.`
       hint = 'See pi’s stderr below.'
       break
+    case 'stopped':
+      head = `The pi subagent ${who} was stopped by the user (/pi runs stop) after ${ran}.`
+      hint =
+        opts.continueHint !== undefined
+          ? 'Its work so far is kept. Ask the user before continuing it or starting over.'
+          : 'Ask the user before starting it again.'
+      break
+    case 'cost':
+      head = `The pi bridge stopped ${who} at its cost cap: it had spent ${formatCost(tally.cost)} of the ${formatCost(cause.capUsd)} a run may cost, after ${ran}.`
+      hint =
+        'Split the task into smaller runs, use a cheaper model, or ask the user to raise the plugin option maxRunCostUsd. A follow-up to this agent is a new run with a cap of its own.'
+      break
     case 'spawn':
       head = `Could not run ${opts.piPath ?? 'pi'} for ${who}: ${cause.message}`
       hint = 'Check that pi is installed and on PATH, or set the plugin option piPath; /pi doctor checks the setup.'
@@ -864,7 +1051,7 @@ export function failureMessage(opts: {
   const step = lastStep(tally)
   lines.push(`Last tool step: ${step ?? '(none)'}`)
   // What the person stopped is theirs to read whole; other failures get a line of it.
-  if (cause.kind === 'user') {
+  if (cause.kind === 'user' || cause.kind === 'stopped') {
     const said = [tally.finalText.trim(), tally.draft.trim()].filter(t => t !== '')
     if (said.length > 0) lines.push('What the agent had written so far:', clip(said.join('\n\n'), INTERRUPTED_MAX))
   } else {
@@ -876,6 +1063,7 @@ export function failureMessage(opts: {
   }
   const err = stderrTail(opts.stderr)
   if (err.length > 0) lines.push('pi stderr (last 5 lines):', ...err.map(l => `  ${l}`))
+  if (opts.notes !== undefined) lines.push(...opts.notes)
   if (opts.continueHint !== undefined) lines.push(opts.continueHint)
   if (opts.resumeHint !== undefined) lines.push(opts.resumeHint)
   lines.push(hint)

@@ -39,8 +39,32 @@ export type PiStep = {
   isError: boolean
 }
 
-/** The live view of one pi subagent run, keyed by the Agent call's tool_use_id. */
+/** A git worktree the engine made for one pi agent, as `$.vcs.isolate` answered it. */
+export type PiWorktree = {
+  /** The copy's folder. */
+  path: string
+  /** The name it was isolated under: the agent's id. */
+  name: string
+  vcs: string
+  branch?: string
+  /** The commit the copy started from. */
+  revision?: string
+}
+
+/** What pi models have spent: runs, tokens and US dollars by `provider/model`. */
+export type PiSpend = Record<string, { runs: number; tokens: number; cost: number }>
+
+/**
+ * The live view of one pi subagent run, keyed by the Agent call's tool_use_id
+ * (a follow-up's by the agent's id and its run number).
+ */
 export type PiRun = {
+  /** The agent the run belongs to: what `/pi runs stop` and SendMessage take. */
+  agentId: string
+  /** Whether it reports back with a task notification and no Agent row shows it. */
+  isBackground: boolean
+  /** The worktree it works in, when it is isolated. */
+  worktree?: string
   agentType: string
   description: string
   model: string
@@ -49,6 +73,8 @@ export type PiRun = {
   /** When the bridge last redrew the row (at least every second while running). */
   updatedAt?: number
   status: 'starting' | 'running' | 'completed' | 'failed' | 'interrupted'
+  /** The run's cost cap in US dollars, when it has one. */
+  costCapUsd?: number
   steps: PiStep[]
   toolCount: number
   tokens: number
@@ -97,6 +123,10 @@ export type PiThread = {
   fallbacks?: PiModel[]
   /** The folder its pi sessions live in. */
   sessionDir: string
+  /** The folder pi runs in, when it is not the session's: inside the agent's worktree. */
+  cwd?: string
+  /** The worktree the agent works in, when it is isolated. */
+  worktree?: PiWorktree
   /** The pi session that holds the conversation so far; unset until a run wrote one. */
   sessionId?: string
   /** Where a background run or a follow-up writes its progress. */
@@ -163,6 +193,7 @@ declare module 'claude-code' {
       agents: Shaped<{ list: PiAgentSummary[] }>
       offers: Shaped<Record<string, string>>
       threads: Shaped<Record<string, PiThread>>
+      spend: Shaped<{ session: PiSpend; allTime: PiSpend }>
     }
   }
 }

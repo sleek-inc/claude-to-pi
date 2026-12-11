@@ -50,6 +50,12 @@
       "description": "Kill a pi run whose tool (e.g. a long bash command) prints nothing for this long, and report it as hung.",
       "default": 180
     },
+    "maxRunCostUsd": {
+      "type": "number",
+      "title": "Cost cap per run (US dollars)",
+      "description": "Stop a pi run once it has spent this much, as pi reports the cost. Checked before each model turn, so a run ends within one turn of the cap, and the turn that spends the last of it still returns its answer. 0: no cap.",
+      "default": 0
+    },
     "maxRunMinutes": {
       "type": "number",
       "title": "Wall-clock cap (minutes)",

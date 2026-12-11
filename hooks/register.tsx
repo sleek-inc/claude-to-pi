@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { PiAgentSummary, PiModel, PiPicker, PiRun, PiSettings, PiThread } from '../types'
+import type { PiAgentSummary, PiModel, PiPicker, PiRun, PiSettings, PiSpend, PiThread, PiWorktree } from '../types'
 import {
   type AgentFile,
   type AgentScope,
@@ -31,6 +31,7 @@ import {
   renderDoctor,
   versionCheck,
 } from './doctor'
+import { addSpend, normalizeSpend, renderRuns, runLine, splitRuns, stopTargets } from './runs'
 import {
   BUILTIN_AGENTS,
   EMPTY_SETTINGS,
@@ -42,18 +43,21 @@ import {
   attemptSummary,
   beginAttempt,
   buildArgv,
+  changeSummary,
   classifyEnd,
   continueHintFor,
   decideBackground,
   failureMessage,
   filterModels,
   findThread,
+  folderInCopy,
   formatCost,
   formatDuration,
   formatModel,
   formatTokens,
   hostExposesBackground,
   interruptedNotice,
+  isOverCostCap,
   isPiAgentId,
   isRetryable,
   THREADS_KEPT,
@@ -84,11 +88,16 @@ import {
   viewOf,
   watchdogCheck,
   withEffort,
+  worktreeNote,
+  type ModelSpend,
   type WatchdogKind,
 } from './pi'
 
 const STORE_KEY = 'settings'
+// What pi models have spent over every session, by model.
+const SPEND_KEY = 'spend'
 const PANE = 'pi-models'
+const RUNS_PANE = 'pi-runs'
 // The live row redraws at least this often, pi output or not, so its elapsed
 // time keeps ticking through a long silent model turn; the watchdogs are
 // checked on the same beat.
@@ -99,11 +108,13 @@ const REDRAW_MS = 1000
 const settingsAtom = atom({ plugin: 'pi', key: 'settings' } as const, EMPTY_SETTINGS, {
   shape: 'settings-2',
 })
-const runsAtom = atom({ plugin: 'pi', key: 'runs' } as const, {}, { shape: 'runs-3' })
+const runsAtom = atom({ plugin: 'pi', key: 'runs' } as const, {}, { shape: 'runs-4' })
+// What pi models have spent in this session, by model.
+const spendAtom = atom({ plugin: 'pi', key: 'spend' } as const, { session: {}, allTime: {} }, { shape: 'spend-1' })
 // What the host's Agent tool offers, read off its full description.
 const hostAtom = atom({ plugin: 'pi', key: 'host' } as const, {}, { shape: 'host-2' })
 // The pi agents whose pi session is kept, so a SendMessage continues them.
-const threadsAtom = atom({ plugin: 'pi', key: 'threads' } as const, {}, { shape: 'threads-1' })
+const threadsAtom = atom({ plugin: 'pi', key: 'threads' } as const, {}, { shape: 'threads-2' })
 const pickerAtom = atom(
   { plugin: 'pi', key: 'picker' } as const,
   { filter: '', thinking: 'inherit', target: 'default', models: [], isLoading: false },
@@ -264,13 +275,17 @@ async function planAgentFile($: $, def: PiAgentDef, effort?: string): Promise<Ru
 }
 
 /** What an Agent call resolves to: a pi run, a refusal, or (undefined) not pi's. */
-type Target = { plan: RunPlan; background: boolean } | { deny: string }
+type Target = { plan: RunPlan; background: boolean; isWorktree?: boolean } | { deny: string }
 
 async function targetOfDef($: $, def: PiAgentDef, effort?: string): Promise<Target> {
-  if (def.isolation !== undefined) {
-    return { deny: `${def.name} runs on pi, which does not support isolation "${def.isolation}" (set in ${def.path}).` }
+  if (def.isolation !== undefined && def.isolation !== 'worktree') {
+    return { deny: `${def.name} runs on pi, which does not support isolation "${def.isolation}" (set in ${def.path}); "worktree" is the one it does.` }
   }
-  return { plan: await planAgentFile($, def, effort), background: def.background }
+  return {
+    plan: await planAgentFile($, def, effort),
+    background: def.background,
+    ...(def.isolation === 'worktree' ? { isWorktree: true } : {}),
+  }
 }
 
 async function resolveTarget($: $, subagentType: unknown, alias?: string, effort?: string): Promise<Target | undefined> {
@@ -549,6 +564,16 @@ type PiJob = {
   sessionDir: string
   /** The pi session a follow-up continues; unset for an Agent call's own run. */
   continueSession?: string
+  /** Whether the run reports back with a task notification (no Agent row shows it). */
+  isBackground: boolean
+  /** The folder pi runs in; unset: the session's. */
+  cwd?: string
+  /** The worktree the run is isolated in: looked at, and removed if left clean, once it ends. */
+  worktree?: PiWorktree
+  /** What the run may cost in US dollars before it is stopped. */
+  costCapUsd?: number
+  /** Aborts when the person stops the run from `/pi runs`. */
+  stop?: AbortSignal
 }
 
 type PiOutcome = {
@@ -564,9 +589,13 @@ type PiOutcome = {
   turnCapped?: number
   /** The pi session that holds the conversation now, when there is one to continue. */
   sessionId?: string
+  /** What the run changed, as the bridge saw it: its worktree's state, else the files pi's own calls wrote. */
+  changeNote?: string
+  /** Whether the run's worktree is still there (it holds work, or could not be read). */
+  isCopyKept?: boolean
 }
 
-/** The lines a finished run's report ends with: recovery, a turn cap, fields pi did not apply. */
+/** The lines a finished run's report ends with: recovery, a turn cap, what it changed, fields pi did not apply. */
 function reportNote(job: PiJob, out: PiOutcome): string | undefined {
   const ranOn = out.tally.models[out.tally.models.length - 1] ?? formatModel(job.plan.model)
   const lines = [
@@ -574,9 +603,107 @@ function reportNote(job: PiJob, out: PiOutcome): string | undefined {
     out.turnCapped !== undefined
       ? `[pi bridge: stopped at the agent's maxTurns (${out.turnCapped}); the answer may be partial.]`
       : undefined,
+    out.changeNote,
     bridgeNote(job.plan.notes ?? []),
   ].filter((l): l is string => l !== undefined)
   return lines.length === 0 ? undefined : lines.join('\n')
+}
+
+// ---------------------------------------------------------------- worktrees
+
+/**
+ * Gets the agent a git worktree of its own from the engine, started from what
+ * the session's folder has committed. Asked again under the same name, the
+ * engine answers the same copy, so a follow-up calls this too.
+ */
+async function makeWorktree($: $, agentId: string): Promise<{ worktree: PiWorktree; cwd: string } | { deny: string }> {
+  try {
+    const from = await $.session.cwd()
+    const made = await $.vcs.isolate({ name: agentId, from, for: 'agent', base: 'head' })
+    if (made.path === undefined) return { deny: made.deny }
+    const root = (await $.vcs.detect({ path: from }).catch(() => null))?.root
+    return {
+      worktree: {
+        path: made.path,
+        name: agentId,
+        vcs: made.vcs,
+        ...(made.branch !== undefined ? { branch: made.branch } : {}),
+        ...(made.revision !== undefined ? { revision: made.revision } : {}),
+      },
+      cwd: folderInCopy(made.path, root, from),
+    }
+  } catch (err) {
+    return { deny: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/** Hands a worktree back to the engine, which removes it only when it holds no work. */
+async function releaseWorktree($: $, w: PiWorktree, reason: string): Promise<boolean> {
+  try {
+    const out = await $.vcs.release({ path: w.path, name: w.name, vcs: w.vcs, isDiscard: false, reason })
+    return out.isReleased === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * What a run's worktree holds once the run is over, as the report's line: a
+ * copy left clean is removed, one with work is kept for the person to review.
+ */
+async function inspectWorktree($: $, w: PiWorktree): Promise<{ note: string; isKept: boolean }> {
+  const base = { path: w.path, ...(w.branch !== undefined ? { branch: w.branch } : {}), ...(w.revision !== undefined ? { revision: w.revision } : {}) }
+  try {
+    const st = await $.vcs.status({ path: w.path, name: w.name, vcs: w.vcs, ...(w.revision !== undefined ? { since: w.revision } : {}) })
+    if (st.changes === undefined) return { note: worktreeNote({ ...base, isRemoved: false, unknown: st.unknown }), isKept: true }
+    if (st.changes.length === 0 && st.unpublished === 0 && (await releaseWorktree($, w, 'the pi run left it clean'))) {
+      return { note: worktreeNote({ ...base, isRemoved: true }), isKept: false }
+    }
+    return { note: worktreeNote({ ...base, changes: st.changes, unpublished: st.unpublished, isRemoved: false }), isKept: true }
+  } catch (err) {
+    return {
+      note: worktreeNote({ ...base, isRemoved: false, unknown: err instanceof Error ? err.message : String(err) }),
+      isKept: true,
+    }
+  }
+}
+
+// -------------------------------------------------------------------- spend
+
+// Writes to the stored totals, one after the other: two runs that end together both count.
+let spendWrites: Promise<void> = Promise.resolve()
+
+/** Adds a finished run's spend to this session's totals and to the stored ones (every session's). */
+async function recordSpend($: $, byModel: Readonly<Record<string, ModelSpend>>): Promise<void> {
+  if (Object.keys(byModel).length === 0) return
+  try {
+    let allTime: PiSpend | undefined
+    spendWrites = spendWrites
+      .then(async () => {
+        // Read anew each time: another Claude Code session may have added to it.
+        allTime = addSpend(normalizeSpend(await $.store.get(SPEND_KEY)), byModel)
+        await $.store.set(SPEND_KEY, allTime)
+      })
+      .catch(() => {})
+    await spendWrites
+    await update($, spendAtom, spend => ({ session: addSpend(spend.session, byModel), allTime: allTime ?? addSpend(spend.allTime, byModel) }))
+  } catch {
+    // The totals are a convenience: a run is not failed over them.
+  }
+}
+
+/** One signal for two: aborted as soon as either is. */
+function eitherSignal(a: AbortSignal | undefined, b: AbortSignal | undefined): AbortSignal | undefined {
+  if (a === undefined) return b
+  if (b === undefined) return a
+  const both = new AbortController()
+  const fire = () => both.abort()
+  if (a.aborted || b.aborted) fire()
+  else {
+    a.addEventListener('abort', fire, { once: true })
+    b.addEventListener('abort', fire, { once: true })
+  }
+  return both.signal
 }
 
 type Pull = IteratorResult<{ stream: 'stdout' | 'stderr'; text: string }, { code: number | null; signal: string | null }>
@@ -589,6 +716,8 @@ type AttemptEnd = {
   silenceMs?: number
   /** The run reached its maxTurns and was stopped there. */
   turnCapped?: boolean
+  /** The run had spent its cost cap when its next model turn was due, and was stopped there. */
+  costCapped?: boolean
 }
 
 /**
@@ -602,7 +731,8 @@ type AttemptEnd = {
  * so far is kept, and the new session id gets a fresh route (on OpenRouter,
  * usually another upstream provider). Each retry doubles the stall limit;
  * later retries move to the fallback models. A hung tool, the wall clock,
- * Esc and other errors end the run with a named error.
+ * the cost cap, Esc (`esc`), a stop from `/pi runs` (`job.stop`) and other
+ * errors end the run with a named error.
  *
  * pi's own pauses are not stalls: the wait it announces ahead of a retry of
  * its own is not counted, and a compaction gets the longer of the two limits.
@@ -613,11 +743,16 @@ type AttemptEnd = {
 async function runPi(
   $: $,
   job: PiJob,
-  signal: AbortSignal | undefined,
+  esc: AbortSignal | undefined,
   onProgress?: (tally: RunTally, history: readonly string[]) => Promise<void>,
 ): Promise<PiOutcome> {
+  const signal = eitherSignal(esc, job.stop)
   const startedAt = await $.clock.now()
   const base: PiRun = {
+    agentId: job.agentId,
+    isBackground: job.isBackground,
+    ...(job.worktree !== undefined ? { worktree: job.worktree.path } : {}),
+    ...(job.costCapUsd !== undefined ? { costCapUsd: job.costCapUsd } : {}),
     agentType: job.plan.agentType,
     description: job.description,
     model: formatModel(job.plan.model),
@@ -657,12 +792,18 @@ async function runPi(
   const attempt = async (argv: string[], stallMs: number): Promise<AttemptEnd> => {
     const end: AttemptEnd = {}
     let lastEventAt = await $.clock.now()
-    const child = $.process.spawn({ argv, env: { PI_SUBAGENT: '1' } })
+    const child = $.process.spawn({ argv, env: { PI_SUBAGENT: '1' }, ...(job.cwd !== undefined ? { cwd: job.cwd } : {}) })
     const iter = child[Symbol.asyncIterator]()
     let tick: Promise<'tick'> | undefined
+    let pull: Promise<Pull> | undefined
+    /** Ends the stream, which kills pi. Not waited on: a hung child may never answer the pull still pending. */
+    const kill = () => {
+      pull?.catch(() => {})
+      void Promise.resolve(iter.return?.({ code: null, signal: 'SIGTERM' })).catch(() => {})
+    }
     try {
       let buffer = ''
-      let pull: Promise<Pull> = iter.next() as Promise<Pull>
+      pull = iter.next() as Promise<Pull>
       for (;;) {
         tick ??= $.clock.sleep(REDRAW_MS, signal !== undefined ? { signal } : undefined).then(() => 'tick' as const)
         const got = await Promise.race([pull, tick])
@@ -680,10 +821,7 @@ async function runPi(
           })
           if (end.watchdog !== undefined) {
             end.silenceMs = silenceMs
-            // Ending the stream kills pi. Don't wait on it: a hung child may
-            // never answer the pull still pending.
-            pull.catch(() => {})
-            void Promise.resolve(iter.return?.({ code: null, signal: 'SIGTERM' })).catch(() => {})
+            kill()
             break
           }
           await draw(now)
@@ -712,6 +850,12 @@ async function runPi(
             end.turnCapped = true
             break
           }
+          // Nor does a turn the run has no money left for. Checked here and not as the
+          // cost comes in, so the turn that spends the last of it still ends as an answer.
+          if (ev.type === 'turn_start' && tally.turns > 0 && isOverCostCap(tally, job.costCapUsd)) {
+            end.costCapped = true
+            break
+          }
           applyEvent(tally, ev)
           sawEvent = true
           quietMs = quietMsOf(ev)
@@ -719,9 +863,8 @@ async function runPi(
         const now = await $.clock.now()
         // The silence clock starts once the pause pi announced is over.
         if (sawEvent) lastEventAt = now + quietMs
-        if (end.turnCapped === true) {
-          pull.catch(() => {})
-          void Promise.resolve(iter.return?.({ code: null, signal: 'SIGTERM' })).catch(() => {})
+        if (end.turnCapped === true || end.costCapped === true) {
+          kill()
           break
         }
         if (now - lastDraw >= REDRAW_MS) await draw(now)
@@ -731,7 +874,9 @@ async function runPi(
       const ev = parseLine(buffer)
       if (ev !== undefined) applyEvent(tally, ev)
     } catch (err) {
-      if (signal?.aborted !== true) end.spawnError = String(err)
+      // Esc ends the child with the dispatch; a stop from /pi runs has only this to end it.
+      if (signal?.aborted === true) kill()
+      else end.spawnError = String(err)
     } finally {
       // The beat still pending rejects if the signal aborts later: nobody waits on it.
       tick?.catch(() => {})
@@ -773,7 +918,13 @@ async function runPi(
       turnCapped = job.plan.maxTurns
       break
     }
-    const attemptCause = classifyEnd({ ...end, aborted: signal?.aborted === true, tally })
+    const attemptCause = classifyEnd({
+      ...end,
+      ...(end.costCapped === true && job.costCapUsd !== undefined ? { costCapUsd: job.costCapUsd } : {}),
+      stopped: job.stop?.aborted === true,
+      aborted: signal?.aborted === true,
+      tally,
+    })
     // A provider hiccup pi recovered from still leaves an answer worth keeping.
     const failed = attemptCause !== undefined && !(attemptCause.kind === 'provider' && tally.finalText.trim() !== '')
     if (!failed) {
@@ -797,6 +948,11 @@ async function runPi(
   const endedAt = await $.clock.now()
   const durationMs = endedAt - startedAt
   const lastModel = tally.models[tally.models.length - 1] ?? formatModel(model)
+  // What the run changed: its worktree as it stands now (which covers what commands
+  // changed too), else the files pi's own edit and write calls wrote.
+  const copy = job.worktree !== undefined ? await inspectWorktree($, job.worktree) : undefined
+  const changeNote = copy !== undefined ? copy.note : changeSummary(tally)
+  await recordSpend($, tally.byModel)
   const error =
     cause !== undefined
       ? failureMessage({
@@ -813,12 +969,16 @@ async function runPi(
           ...(kept !== undefined ? { continueHint: continueHintFor(job.agentId) } : {}),
           ...(kept !== undefined && cause.kind !== 'user'
             ? {
-                resumeHint: `By hand: inspect or continue it with \`${job.piPath} --session-dir ${job.sessionDir} --fork ${kept}\`.`,
+                resumeHint: `By hand: inspect or continue it with \`${job.piPath} --session-dir ${job.sessionDir} --fork ${kept}\`${
+                  job.cwd !== undefined ? `, run in ${job.cwd}` : ''
+                }.`,
               }
             : {}),
+          ...(changeNote !== undefined ? { notes: [changeNote] } : {}),
         })
       : undefined
-  const status: PiRun['status'] = cause?.kind === 'user' ? 'interrupted' : cause !== undefined ? 'failed' : 'completed'
+  const status: PiRun['status'] =
+    cause?.kind === 'user' || cause?.kind === 'stopped' ? 'interrupted' : cause !== undefined ? 'failed' : 'completed'
   await update($, runsAtom, runs => ({
     ...runs,
     [job.runKey]: { ...viewOf(base, tally), status, endedAt, ...(error !== undefined ? { error } : {}) },
@@ -830,6 +990,8 @@ async function runPi(
     ...(cause !== undefined ? { cause, error } : {}),
     ...(turnCapped !== undefined ? { turnCapped } : {}),
     ...(kept !== undefined ? { sessionId: kept } : {}),
+    ...(changeNote !== undefined ? { changeNote } : {}),
+    ...(copy?.isKept === true ? { isCopyKept: true } : {}),
   }
 }
 
@@ -895,8 +1057,17 @@ type Threads = {
    * load's name was left behind by a reload: its pi process is gone.
    */
   instance: string
+  /** What stops each agent's run going now, for `/pi runs stop`. */
+  stops: Map<string, AbortController>
   /** Builds the job that continues an agent with one more message. */
   followUp: (thread: PiThread, text: string) => PiJob
+}
+
+/** A fresh stop for an agent's next run; the signal its job carries. */
+function armStop(th: Threads, agentId: string): AbortSignal {
+  const stop = new AbortController()
+  th.stops.set(agentId, stop)
+  return stop.signal
 }
 
 /** Records the agent an Agent call starts, as running. */
@@ -919,6 +1090,8 @@ async function openThread(
       plan: job.plan,
       ...(fallbacks.length > 0 ? { fallbacks: [...fallbacks] } : {}),
       sessionDir: job.sessionDir,
+      ...(job.cwd !== undefined ? { cwd: job.cwd } : {}),
+      ...(job.worktree !== undefined ? { worktree: job.worktree } : {}),
       outputFile,
       status: 'running' as const,
       runner: th.instance,
@@ -960,17 +1133,19 @@ async function settleThread(
 ): Promise<{ thread?: PiThread; next?: string }> {
   const now = await $.clock.now()
   const status: PiThread['status'] =
-    out.cause === undefined ? 'idle' : out.cause.kind === 'user' ? 'interrupted' : 'failed'
+    out.cause === undefined ? 'idle' : out.cause.kind === 'user' || out.cause.kind === 'stopped' ? 'interrupted' : 'failed'
   // The state is written compare-and-set, so this may run again: it only fills the box.
-  const box: { thread?: PiThread; next?: string; gone: string[] } = { gone: [] }
+  const box: { thread?: PiThread; next?: string; gone: string[]; copies: PiWorktree[] } = { gone: [], copies: [] }
   await update($, threadsAtom, threads => {
     box.thread = undefined
     box.next = undefined
     box.gone = []
+    box.copies = []
     const { [job.agentId]: was, ...others } = threads
     let all: Record<string, PiThread> = others
     if (was === undefined || out.sessionId === undefined) {
       box.gone.push(job.sessionDir)
+      if (job.worktree !== undefined) box.copies.push(job.worktree)
     } else if (was.queue.length > 0) {
       box.next = joinQueued(was.queue)
       box.thread = { ...was, sessionId: out.sessionId, status: 'running', runner: th.instance, queue: [], runs: was.runs + 1, updatedAt: now }
@@ -981,16 +1156,19 @@ async function settleThread(
         sessionId: out.sessionId,
         status,
         updatedAt: now,
-        // The model reads nothing of an interrupted call's answer: it is told with the next prompt.
-        ...(status === 'interrupted' && out.error !== undefined ? { untold: interruptedNotice(job.description, out.error) } : {}),
+        // The model reads nothing of the answer to a call Esc interrupted: it is told with the next prompt.
+        ...(out.cause?.kind === 'user' && out.error !== undefined ? { untold: interruptedNotice(job.description, out.error) } : {}),
       }
       all = { ...others, [job.agentId]: box.thread }
     }
     const pruned = pruneThreads(all)
     box.gone.push(...pruned.dropped.map(t => t.sessionDir))
+    for (const t of pruned.dropped) if (t.worktree !== undefined) box.copies.push(t.worktree)
     return pruned.kept
   })
   await removeDirs($, box.gone)
+  // An agent that is forgotten gives its worktree back; the engine keeps one that holds work.
+  for (const copy of box.copies) await releaseWorktree($, copy, 'the pi agent is no longer kept')
   return { ...(box.thread !== undefined ? { thread: box.thread } : {}), ...(box.next !== undefined ? { next: box.next } : {}) }
 }
 
@@ -1004,6 +1182,8 @@ function launchFollowUp($: $, th: Threads, thread: PiThread, text: string): void
     await $.fs
       .write(thread.outputFile, `# ${thread.agentType}: ${thread.description}\n\nContinuing the agent's pi session with a new message.\n`)
       .catch(() => {})
+    // A worktree left clean was removed when the last run ended: the engine makes it again, at the same place.
+    if (thread.worktree !== undefined) await makeWorktree($, thread.agentId)
     await runInBackground($, th, job, thread.outputFile, 'reply')
   })().catch(err => {
     void abandonThread($, th, thread.agentId)
@@ -1024,6 +1204,7 @@ async function runInBackground($: $, th: Threads, job: PiJob, outputFile: string
     lastWrite = now
     await $.fs.write(outputFile, progressReport(job, tally, history, '## Status\nRunning…'))
   })
+  th.stops.delete(job.agentId)
   const { thread, next } = await settleThread($, th, job, out)
   const ok = out.error === undefined
   const ranOn = out.tally.models[out.tally.models.length - 1] ?? formatModel(job.plan.model)
@@ -1052,8 +1233,49 @@ async function runInBackground($: $, th: Threads, job: PiJob, outputFile: string
   })
 }
 
+/** Stops the runs a target means, and says what became of each. */
+async function stopRuns($: $, th: Threads, target: string): Promise<string> {
+  const runs = await read($, runsAtom)
+  const ids = stopTargets(runs, target)
+  if (ids.length === 0) {
+    return splitRuns(runs).active.length === 0
+      ? 'No pi run is going.'
+      : `No running pi agent matches "${target}". /pi runs list shows their ids.`
+  }
+  const stopped: string[] = []
+  const gone: string[] = []
+  for (const id of ids) {
+    const stop = th.stops.get(id)
+    if (stop === undefined) gone.push(id)
+    else {
+      stop.abort()
+      stopped.push(id)
+    }
+  }
+  if (gone.length > 0) {
+    // Left as running by a reload that ended their pi process: put right here.
+    const now = await $.clock.now()
+    await update($, runsAtom, all =>
+      Object.fromEntries(
+        Object.entries(all).map(([key, run]) =>
+          gone.includes(run.agentId) && run.endedAt === undefined
+            ? [key, { ...run, status: 'failed' as const, endedAt: now, error: 'its pi process ended with a reload of the plugin' }]
+            : [key, run],
+        ),
+      ),
+    )
+  }
+  return [
+    stopped.length > 0
+      ? `Stopping ${stopped.join(', ')}. ${stopped.length === 1 ? 'It reports' : 'Each reports'} back as stopped, and the work so far is kept.`
+      : '',
+    gone.length > 0 ? `${gone.join(', ')}: no pi process is left to stop (the plugin was reloaded); marked as ended.` : '',
+  ]
+    .filter(x => x !== '')
+    .join('\n')
+}
+
 export const register: Register = (on, options) => {
-  const { piPath, isolate, background, limits, retries } = readOptions(options)
 
   // ------------------------------------------------------------- lifecycle
 
@@ -1061,8 +1283,11 @@ export const register: Register = (on, options) => {
   const claimed = new Set<string>()
 
   // The agents this module has a pi process running for, and how one is continued.
+  const { piPath, isolate, background, limits, retries, costCapUsd } = readOptions(options)
+
   const threads: Threads = {
     instance: crypto.randomUUID(),
+    stops: new Map<string, AbortController>(),
     followUp: (thread, text) => ({
       piPath,
       isolate,
@@ -1077,6 +1302,11 @@ export const register: Register = (on, options) => {
       agentId: thread.agentId,
       sessionDir: thread.sessionDir,
       ...(thread.sessionId !== undefined ? { continueSession: thread.sessionId } : {}),
+      isBackground: true,
+      ...(thread.cwd !== undefined ? { cwd: thread.cwd } : {}),
+      ...(thread.worktree !== undefined ? { worktree: thread.worktree } : {}),
+      ...(costCapUsd !== undefined ? { costCapUsd } : {}),
+      stop: armStop(threads, thread.agentId),
     }),
   }
 
@@ -1087,8 +1317,8 @@ export const register: Register = (on, options) => {
     showStatus($, s)
     await $.command.register({
       name: 'pi',
-      description: 'Choose the pi provider/model for pi subagents, map tiers, write pi agent files, check the setup',
-      argumentHint: '[status | doctor | model <provider/model[:thinking]> | tier <haiku|sonnet|opus|fable> <ref> | profile add|rm|list | fallback add|rm|clear|list | models [search]]',
+      description: 'Choose the pi provider/model for pi subagents, map tiers, write pi agent files, check the setup, list and stop pi runs',
+      argumentHint: '[status | doctor | runs [stop <id>|all] | model <provider/model[:thinking]> | tier <haiku|sonnet|opus|fable> <ref> | profile add|rm|list | fallback add|rm|clear|list | models [search]]',
       immediate: true,
     })
     await registerAgents($, s)
@@ -1097,6 +1327,12 @@ export const register: Register = (on, options) => {
       await refreshAgents($)
     } catch (err) {
       $.ui.log(`pi: could not read agent files: ${String(err)}`, { to: 'debug' })
+    }
+    try {
+      const allTime = normalizeSpend(await $.store.get(SPEND_KEY))
+      await update($, spendAtom, spend => ({ ...spend, allTime }))
+    } catch {
+      // The totals show as they stood.
     }
     // Not waited on: the session does not start later for it.
     void checkPiAtStart($, piPath)
@@ -1138,12 +1374,27 @@ export const register: Register = (on, options) => {
     if ('deny' in target) return { deny: target.deny }
     claimed.add(e.tool_use_id)
     const { plan } = target
-    if (e.isolation !== undefined) {
-      return { deny: `${plan.agentType} runs on pi, which does not support isolation "${e.isolation}"; call again without it.` }
+    if (e.isolation !== undefined && e.isolation !== 'worktree') {
+      return { deny: `${plan.agentType} runs on pi, which does not support isolation "${e.isolation}"; "worktree" is the one it does.` }
     }
     const settings = await read($, settingsAtom)
 
+    // An agent file with `background: true` always runs in the background, as in Claude Code.
+    const flag = target.background ? true : (e as { run_in_background?: unknown }).run_in_background
+    const mode = decideBackground(
+      background,
+      flag,
+      background === 'auto' && flag === undefined ? await agentExposesBackground($) : undefined,
+    )
+
     const agentId = `pi-${crypto.randomUUID().slice(0, 12)}`
+    // With `isolation: "worktree"` (on the call or in the agent file) pi works in a copy of its own.
+    const copy = e.isolation === 'worktree' || target.isWorktree === true ? await makeWorktree($, agentId) : undefined
+    if (copy !== undefined && 'deny' in copy) {
+      return {
+        deny: `${plan.agentType} could not get a git worktree to run in: ${copy.deny}. Call again without isolation to run it in the session's own folder.`,
+      }
+    }
     const tmp = await tempDir($)
     const job: PiJob = {
       piPath,
@@ -1157,20 +1408,22 @@ export const register: Register = (on, options) => {
       runKey: e.tool_use_id,
       agentId,
       sessionDir: `${tmp}/claude-pi/sessions/${agentId}`,
+      isBackground: mode.background,
+      ...(copy !== undefined ? { cwd: copy.cwd, worktree: copy.worktree } : {}),
+      ...(costCapUsd !== undefined ? { costCapUsd } : {}),
+      stop: armStop(threads, agentId),
     }
 
-    // An agent file with `background: true` always runs in the background, as in Claude Code.
-    const flag = target.background ? true : (e as { run_in_background?: unknown }).run_in_background
-    const mode = decideBackground(
-      background,
-      flag,
-      background === 'auto' && flag === undefined ? await agentExposesBackground($) : undefined,
-    )
     // Where a background run, and any follow-up to this agent, writes its progress.
     const outputFile = `${tmp}/claude-pi/${job.agentId}.md`
     await openThread($, threads, job, outputFile, settings.fallbacks ?? [], (e as { name?: string }).name)
     if (mode.background) {
-      await $.fs.write(outputFile, `# ${plan.agentType}: ${e.description}\n\nStarting pi (${formatModel(plan.model)}) in the background: ${mode.reason}.\n`)
+      await $.fs.write(
+        outputFile,
+        `# ${plan.agentType}: ${e.description}\n\nStarting pi (${formatModel(plan.model)}) in the background: ${mode.reason}.${
+          copy !== undefined ? `\nIt works in a git worktree of its own: ${copy.worktree.path}` : ''
+        }\n`,
+      )
       void runInBackground($, threads, job, outputFile, 'run').catch(err => {
         void abandonThread($, threads, job.agentId)
         $.ui.toast(`${plan.agentType} failed to report back: ${String(err)}`)
@@ -1195,6 +1448,7 @@ export const register: Register = (on, options) => {
       await abandonThread($, threads, job.agentId)
       throw err
     })
+    threads.stops.delete(job.agentId)
     const settled = await settleThread($, threads, job, out)
     if (settled.thread !== undefined && settled.next !== undefined) launchFollowUp($, threads, settled.thread, settled.next)
     if (out.error !== undefined) return { deny: out.error }
@@ -1208,6 +1462,9 @@ export const register: Register = (on, options) => {
         durationMs: out.durationMs,
         ...(note !== undefined ? { note } : {}),
         canContinue: settled.thread !== undefined,
+        ...(out.isCopyKept === true && job.worktree !== undefined
+          ? { worktree: { path: job.worktree.path, ...(job.worktree.branch !== undefined ? { branch: job.worktree.branch } : {}) } }
+          : {}),
       }),
     }
   }).catch(($, e, next) =>
@@ -1303,6 +1560,8 @@ export const register: Register = (on, options) => {
     try {
       const idle = Object.values(await read($, threadsAtom)).filter(t => t.status === 'idle')
       await removeDirs($, idle.map(t => t.sessionDir), 2_000)
+      // Their worktrees go back to the engine, which keeps any that holds work.
+      await Promise.all(idle.map(t => (t.worktree !== undefined ? releaseWorktree($, t.worktree, 'the session ended') : undefined)))
     } catch {
       // The folders sit in the temp directory; the exit is not held up for them.
     }
@@ -1354,6 +1613,54 @@ export const register: Register = (on, options) => {
     )
   })
 
+  // --------------------------------------------------------------- /pi runs
+
+  on('ui.render', { component: 'Pane', requestId: RUNS_PANE }, async ($, e) => {
+    const runs = await read($, runsAtom)
+    const spend = await read($, spendAtom)
+    const now = await $.clock.now()
+    const text = renderRuns({
+      runs,
+      now,
+      session: spend.session,
+      allTime: spend.allTime,
+      ...(costCapUsd !== undefined ? { capUsd: costCapUsd } : {}),
+    })
+    if (e.surface === 'mobile') {
+      const { Box, Text } = $.ui.resolve(e)
+      return (
+        <Box flexDirection="column">
+          <Text>{text}</Text>
+          <Text dimColor>Stop a run with /pi runs stop &lt;agent id&gt;.</Text>
+        </Box>
+      )
+    }
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const { active } = splitRuns(runs)
+    // The list as text, less its first lines: the running ones are drawn here, each with its Stop.
+    const rest = text.split('\n').slice(1 + active.length)
+    return (
+      <Box flexDirection="column">
+        <Text bold>{active.length === 0 ? 'No pi run is going.' : `Running (${active.length})`}</Text>
+        {active.map(run => (
+          <Box key={`run:${run.agentId}`}>
+            <Button key={`stop:${run.agentId}`} label="Stop" onPress={() => void stopRuns($, threads, run.agentId).then(msg => $.ui.toast(msg))} />
+            <Text>{` ${runLine(run, now)}`}</Text>
+          </Box>
+        ))}
+        {rest.map(line => (
+          <Text dimColor={line.startsWith('  ')}>{line}</Text>
+        ))}
+        <Box>
+          {active.length > 1 && (
+            <Button key="stop-all" label="Stop all" onPress={() => void stopRuns($, threads, 'all').then(msg => $.ui.toast(msg))} />
+          )}
+          <Button key="close" label="Close" role="dismiss" onPress={() => void $.ui.close({ id: RUNS_PANE })} />
+        </Box>
+      </Box>
+    )
+  })
+
   // ---------------------------------------------------------- /pi command
 
   on('command.run', { command: 'pi' }, async ($, e) => {
@@ -1375,6 +1682,37 @@ export const register: Register = (on, options) => {
     }
     if (sub === 'help') return { text: HELP }
     if (sub === 'doctor' || sub === 'check') return { text: await runDoctor($, piPath, s, background) }
+
+    if (sub === 'runs' || sub === 'run') {
+      const [action, target] = rest
+      if (action === 'stop') {
+        if (target === undefined) return { text: 'Usage: /pi runs stop <agent id>|all' }
+        return { text: await stopRuns($, threads, target) }
+      }
+      if (action === 'reset') {
+        await $.store.set(SPEND_KEY, {})
+        await update($, spendAtom, () => ({ session: {}, allTime: {} }))
+        return { text: 'The spend totals are back at zero.' }
+      }
+      if (action !== undefined && action !== 'list') return { text: 'Usage: /pi runs [list | stop <agent id>|all | reset]' }
+      const spend = await read($, spendAtom)
+      const text = renderRuns({
+        runs: await read($, runsAtom),
+        now: await $.clock.now(),
+        session: spend.session,
+        allTime: spend.allTime,
+        ...(costCapUsd !== undefined ? { capUsd: costCapUsd } : {}),
+      })
+      if (action === 'list') return { text }
+      // Where a pane can be placed it stays open and current, with a Stop on each run; elsewhere the list is the answer.
+      try {
+        const { isPlaced } = await $.ui.open({ id: RUNS_PANE, title: 'pi runs', focus: true, closeOnEscape: true })
+        if (isPlaced) return { text: 'Opened the pi runs view.' }
+      } catch {
+        // No pane here.
+      }
+      return { text }
+    }
 
     if (sub === 'model') {
       const ref = rest[0]
@@ -1643,6 +1981,8 @@ const HELP = [
   '/pi                         open the model picker',
   '/pi status                  show which pi models the pi subagents and pi agent files use',
   '/pi doctor                  check pi, its version, and the sign-in and id of every model set here',
+  '/pi runs                    list pi runs with their cost, and what each model has spent (list: as text)',
+  '/pi runs stop <id>|all      stop a running pi agent; its work so far is kept (reset: zero the spend totals)',
   '/pi model <ref>|reset       set the default model (ref: provider/model[:thinking])',
   '/pi <provider/model>        shorthand for /pi model',
   '/pi tier <alias> <ref>|reset  map the Agent tool’s model alias (haiku, sonnet, opus, fable) to a pi model',
