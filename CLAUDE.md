@@ -17,7 +17,8 @@ claude --plugin-dir .         # try it in a live session (needs `pi` on PATH)
 - `tsconfig.json` extends `.claude-plugin/types/tsconfig.json`, which is gitignored and absent from a fresh clone, so `tsc` doesn't work there.
 - `validate` may report a missing icon; that is a plugin-directory check and doesn't fail validation.
 - CI (`.github/workflows/ci.yml`) installs Claude Code and runs the two commands above; neither needs a signed-in account. Add an entry to `CHANGELOG.md` and bump `version` in `.claude-plugin/plugin.json` with a release.
-- To type-check without `.claude-plugin/types/`, point a scratch `tsconfig.json` (the options are in the header of the engine's type file, which the `plugin-authoring` skill writes) at that file and at `hooks`, `types` and `tests`.
+- To type-check without `.claude-plugin/types/`, point a scratch `tsconfig.json` (the options are in the header of the engine's type file, which the `plugin-authoring` skill writes) at that file and at `hooks`, `pi`, `types` and `tests`. `tsc` does not catch what the engine refuses at load, so run the tests too.
+- To try a change against a real pi without a terminal, drive `claude -p --plugin-dir . --input-format stream-json --output-format stream-json --verbose` from a script: slash commands and Agent calls work as user messages, and a `control_request` with `subtype: "interrupt"` stands in for Esc. A scratch project with its own `.claude/settings.json` and `.mcp.json` keeps deny rules and MCP servers out of your own settings. Run `/pi runs reset` afterwards: a `--plugin-dir` copy shares the installed plugin's store, spend totals included.
 
 ## Architecture
 
@@ -36,9 +37,11 @@ The split that matters is pure vs. effectful:
 
 1. The `tool.call` hook on `Agent` calls `resolveTarget`. `pi:agent`/`pi:explore` are planned from settings (`planRun`). Any other name is looked up in `.claude/agents/` files, and is pi's only if the winning file's `model` starts with `pi:`. Everything else goes to `next(e)` untouched.
 2. The result is a `RunPlan`, the common form both kinds of agent reduce to; `buildArgv` turns it into pi flags.
-3. `runPi` is the core loop. It races pi's output against a 1 s tick that redraws the live row and checks the watchdogs. On a stall or transient provider error it kills pi and resumes by `--fork`ing the run's session, with a doubled stall limit and, from the second retry on, fallback models.
-4. Foreground runs return a `completed` Agent record. Background runs return `async_launched` at once and later submit a `<task-notification>` through `$.prompt.submit`.
-5. Either way the agent becomes a `PiThread` in `threadsAtom`: its plan, its session folder and the pi session that holds the conversation. The `session.send` hook answers a SendMessage to it by running pi again on that session (`--session-id`) in the background.
+3. With `isolation: "worktree"` (on the call or in the agent file) `makeWorktree` gets the agent a copy from the engine, and pi is started in it.
+4. `runPi` is the core loop. Before the first attempt `bridgeFor` builds what the pi extension applies in this run (deny rules, MCP servers). The loop then races pi's output against a 1 s tick that redraws the live row and checks the watchdogs. On a stall or transient provider error it kills pi and resumes by `--fork`ing the run's session, with a doubled stall limit and, from the second retry on, fallback models. pi's own pauses are not stalls: the delay it announces before a retry of its own (`quietMsOf`) is not counted, and a compaction gets the idle limit (`silenceLimit`). The cost cap and `maxTurns` end a run at a `turn_start`; Esc and `/pi runs stop` end it through abort signals.
+5. When pi is done, `runPi` works out what the run changed (the worktree's status, else `changeSummary` from pi's own `edit` and `write` events), adds the run's spend to the totals (`recordSpend`: this session's in `spendAtom`, every session's in `$.store` under `spend`), and builds the failure message if there is one.
+6. Foreground runs return a `completed` Agent record. Background runs return `async_launched` at once and later submit a `<task-notification>` through `$.prompt.submit`. `reportNote` appends the bridge's notes to the report either way.
+7. Either way the agent becomes a `PiThread` in `threadsAtom`: its plan, its session folder, its worktree and the pi session that holds the conversation. The `session.send` hook answers a SendMessage to it by running pi again on that session (`--session-id`) in the background.
 
 Failures the model should read are returned as `{ deny: message }`, not thrown.
 
@@ -60,10 +63,11 @@ Failures the model should read are returned as `{ deny: message }`, not thrown.
 - A plugin can't see the Agent tool's schema, so whether `run_in_background` exists is inferred from its description text (`tool.describe` hook, `hostExposesBackground`).
 - `PiSettings.profiles` is legacy: kept only so `migrateProfiles` can move old profiles to `~/.claude/agents/` at session start.
 - User options are declared in `.claude-plugin/plugin.json` (`userConfig`) and read by `readOptions` in `pi.ts`; change both, and the README table.
+- Everything the tally knows comes from pi's JSON events, folded in `applyEvent`: tool steps, usage by model, the files `edit` and `write` changed (a call counts only once pi reports it done), pi's own retries and compactions, and calls the extension blocked. A new thing to report starts there, with a recorded event shape in a test.
 
 ## Tests
 
-`tests/pi.test.ts`, `tests/doctor.test.ts`, `tests/runs.test.ts`, `tests/mcp.test.ts`, `tests/rules.test.ts` and `tests/agents.test.ts` test the pure modules directly (`rules.test.ts` also drives the pi extension's `install` with a fake pi). `tests/register.test.tsx` drives the hooks through `claude-code/testing`: each test gets `($, on)` and uses `on(...)` to stand in for the engine, with `engine(on)` (registrations and the mocked clock), `fakeFs` and `fakePi` as helpers. `tests/fixture.ts` is a trimmed recording of pi's JSON event stream.
+`tests/pi.test.ts`, `tests/doctor.test.ts`, `tests/runs.test.ts`, `tests/mcp.test.ts`, `tests/rules.test.ts` and `tests/agents.test.ts` test the pure modules directly (`rules.test.ts` also drives the pi extension's `install` with a fake pi). `tests/register.test.tsx` drives the hooks through `claude-code/testing`: each test gets `($, on)` and uses `on(...)` to stand in for the engine, with helpers that each fake one part of it: `engine(on, { settings })` (registrations, the mocked clock, and Claude Code's settings), `fakeFs`, `fakePi` and `fakePiAt` (which also records each run's folder and environment), `backgroundHooks` (files, toasts, notifications, removed folders), `fakeVcs` (the engine's worktrees), `fakeState` (the plugin's atoms, to seed a state a test can't reach) and `doctorPi`. A test's `on(...)` calls must all come before its first `$` call, and each event can be answered once, so a helper that answers an event can't be combined with another that does. `tests/fixture.ts` is a trimmed recording of pi's JSON event stream.
 
 ## Skills
 
