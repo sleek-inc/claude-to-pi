@@ -1,10 +1,13 @@
 {
   "name": "pi",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Run Claude Code subagents on the pi coding agent, with any pi provider and model.",
   "author": {
-    "name": "Batista Harahap"
+    "name": "Sleek Inc",
+    "url": "https://github.com/sleek-inc"
   },
+  "homepage": "https://claude-to-pi.sleek-inc.app",
+  "repository": "https://github.com/sleek-inc/claude-to-pi",
   "license": "MIT",
   "keywords": [
     "pi",
