@@ -2,7 +2,7 @@
 // model references, argv, the event stream, and the Agent tool's record.
 // Nothing here touches `$`, so it is tested directly.
 
-import type { PiModel, PiModelRow, PiProfile, PiRun, PiSettings, PiStep } from '../types'
+import type { PiModel, PiModelRow, PiProfile, PiRun, PiSettings, PiStep, PiThread, RunPlan } from '../types'
 
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 export const TIER_ALIASES = ['haiku', 'sonnet', 'opus', 'fable'] as const
@@ -66,27 +66,7 @@ export function filterModels(rows: readonly PiModelRow[], filter: string): PiMod
   })
 }
 
-/** What one pi subagent run is asked to do and on what. */
-export type RunPlan = {
-  agentType: string
-  model?: PiModel
-  /** Whether the run can change nothing; adds the read-only brief. */
-  readOnly: boolean
-  /** pi's tool allowlist (`--tools`); undefined: pi's defaults; empty: no tools. */
-  tools?: string[]
-  /** pi's tool denylist (`--exclude-tools`). */
-  excludeTools?: string[]
-  /** Whether pi's MCP servers connect (`--no-mcp` when false). */
-  mcp?: boolean
-  /** The agent's own instructions, appended after the subagent brief. */
-  prompt?: string
-  /** Leave out AGENTS.md / CLAUDE.md (`--no-context-files`). */
-  noContextFiles?: boolean
-  /** Stop the run after this many model turns, keeping what it has. */
-  maxTurns?: number
-  /** Lines the bridge appends to the report (fields pi did not apply). */
-  notes?: string[]
-}
+export type { RunPlan } from '../types'
 
 /**
  * Plans a run of a built-in pi agent type (`pi:agent`, `pi:explore`). The
@@ -127,8 +107,10 @@ export const READ_ONLY_BRIEF =
 
 /**
  * Where a run keeps its pi session. A fresh attempt names its own session
- * `id`; a retry `fork`s the session an earlier attempt left, which keeps the
- * work done so far under a new session id. Without one the run is ephemeral.
+ * `id`, and a follow-up names the `id` of the session it continues (pi opens
+ * the session with that id when there is one). A retry `fork`s the session an
+ * earlier attempt left, which keeps the work done so far under a new session
+ * id. Without one the run is ephemeral.
  */
 export type SessionArgs = { dir: string; id?: string; fork?: string }
 
@@ -206,6 +188,16 @@ export type RunTally = {
   sawMessage: boolean
   /** Model turns started, over every attempt. */
   turns: number
+  /** What pi is doing besides a model turn or a tool: retrying a failed request, compacting. */
+  activity?: string
+  /** Whether pi is compacting the session: one silent model call of its own. */
+  isCompacting: boolean
+  /** Failed requests pi retried by itself, over every attempt. */
+  piRetries: number
+  /** Times pi compacted the session, over every attempt. */
+  compactions: number
+  /** The assistant message pi is streaming now, as far as it got. */
+  draft: string
 }
 
 export function newTally(): RunTally {
@@ -227,6 +219,10 @@ export function newTally(): RunTally {
     openTools: [],
     sawMessage: false,
     turns: 0,
+    isCompacting: false,
+    piRetries: 0,
+    compactions: 0,
+    draft: '',
   }
 }
 
@@ -250,6 +246,9 @@ export function beginAttempt(tally: RunTally): RunTally {
   tally.isSettled = false
   tally.sessionId = undefined
   tally.sawMessage = false
+  tally.activity = undefined
+  tally.isCompacting = false
+  tally.draft = ''
   return tally
 }
 
@@ -287,6 +286,42 @@ function textOf(content: unknown): string {
     .join('')
 }
 
+/** How much of a streamed message the tally keeps, for a run that is cut off. */
+const DRAFT_MAX = 20_000
+
+function addUsage(tally: RunTally, raw: unknown): void {
+  const usage = (raw ?? {}) as Json
+  tally.input += Number(usage.input ?? 0)
+  tally.output += Number(usage.output ?? 0)
+  tally.cacheRead += Number(usage.cacheRead ?? 0)
+  tally.cacheWrite += Number(usage.cacheWrite ?? 0)
+  tally.cost += Number(((usage.cost ?? {}) as Json).total ?? 0)
+}
+
+function attemptOf(event: Json): string {
+  const max = Number(event.maxAttempts ?? 0)
+  return max > 0 ? `${String(event.attempt ?? '?')}/${max}` : String(event.attempt ?? '?')
+}
+
+/**
+ * How long pi said it will now wait before it does anything: the pause ahead
+ * of a retry of its own. Silence for that long is expected, not a stall.
+ */
+export function quietMsOf(event: Json): number {
+  if (event.type !== 'auto_retry_start' && event.type !== 'summarization_retry_scheduled') return 0
+  const ms = Number(event.delayMs ?? 0)
+  return Number.isFinite(ms) && ms > 0 ? ms : 0
+}
+
+/**
+ * The silence an attempt allows while pi waits on a model. A compaction is one
+ * long request that streams nothing, so it gets at least the idle limit a
+ * silent tool gets.
+ */
+export function silenceLimit(tally: Pick<RunTally, 'isCompacting'>, stallMs: number, limits: RunLimits): number {
+  return tally.isCompacting ? Math.max(stallMs, limits.idleMs) : stallMs
+}
+
 /** Folds one parsed JSON event into the tally (mutates and returns it). */
 export function applyEvent(tally: RunTally, event: Json): RunTally {
   switch (event.type) {
@@ -318,19 +353,22 @@ export function applyEvent(tally: RunTally, event: Json): RunTally {
     }
     case 'message_update': {
       const inner = event.assistantMessageEvent as Json | undefined
-      if (inner?.type === 'text_delta') tally.tail = (tally.tail + str(inner.delta)).slice(-400)
+      if (inner?.type === 'text_delta') {
+        tally.tail = (tally.tail + str(inner.delta)).slice(-400)
+        tally.draft = (tally.draft + str(inner.delta)).slice(-DRAFT_MAX)
+      }
       break
     }
+    case 'message_start':
+      if ((event.message as Json | undefined)?.role === 'assistant') tally.draft = ''
+      break
     case 'message_end': {
       const msg = event.message as Json | undefined
       if (msg !== undefined) tally.sawMessage = true
       if (msg?.role !== 'assistant') break
-      const usage = (msg.usage ?? {}) as Json
-      tally.input += Number(usage.input ?? 0)
-      tally.output += Number(usage.output ?? 0)
-      tally.cacheRead += Number(usage.cacheRead ?? 0)
-      tally.cacheWrite += Number(usage.cacheWrite ?? 0)
-      tally.cost += Number(((usage.cost ?? {}) as Json).total ?? 0)
+      // The message is whole now: what it said is the answer so far, not a draft.
+      tally.draft = ''
+      addUsage(tally, msg.usage)
       const model = `${str(msg.provider)}/${str(msg.model)}`
       if (model !== '/' && !tally.models.includes(model)) tally.models.push(model)
       const text = textOf(msg.content)
@@ -345,6 +383,41 @@ export function applyEvent(tally: RunTally, event: Json): RunTally {
     case 'agent_settled':
       tally.isSettled = true
       if (event.aborted === true && tally.error === undefined) tally.error = 'pi run was aborted'
+      break
+    // pi retries a failed request by itself, after a pause that grows each time.
+    case 'auto_retry_start': {
+      tally.piRetries++
+      const why = oneLine(str(event.errorMessage), 80)
+      tally.activity = `pi is retrying the request (${attemptOf(event)})${why === '' ? '' : `: ${why}`}`
+      break
+    }
+    case 'auto_retry_end':
+      tally.activity = undefined
+      if (event.success === false && tally.error === undefined && str(event.finalError) !== '') {
+        tally.error = str(event.finalError)
+      }
+      break
+    // Compaction is a model call of pi's own that streams nothing until it ends.
+    case 'compaction_start':
+      tally.isCompacting = true
+      tally.activity = 'pi is compacting its context'
+      break
+    case 'compaction_end': {
+      tally.isCompacting = false
+      tally.activity = undefined
+      const result = event.result as Json | undefined
+      if (result !== undefined) {
+        tally.compactions++
+        addUsage(tally, result.usage)
+      }
+      break
+    }
+    case 'summarization_retry_scheduled':
+      tally.piRetries++
+      tally.activity = `pi is retrying the compaction (${attemptOf(event)})`
+      break
+    case 'summarization_retry_finished':
+      tally.activity = tally.isCompacting ? 'pi is compacting its context' : undefined
       break
     default:
       break
@@ -390,6 +463,8 @@ export function agentRecord(opts: {
   durationMs: number
   /** A line from the bridge appended to the report, e.g. that the run recovered from a stall. */
   note?: string
+  /** Whether the run's pi session is kept, so a SendMessage to `agentId` continues it. */
+  canContinue?: boolean
 }) {
   const { agentId, agentType, prompt, tally, durationMs, note } = opts
   const model = tally.models[tally.models.length - 1]
@@ -398,8 +473,7 @@ export function agentRecord(opts: {
   const text = note === undefined ? answer : `${answer}\n\n${note}`
   return {
     status: 'completed' as const,
-    // pi runs are one-shot (--no-session): there is no agent to SendMessage.
-    canContinueAgent: false,
+    canContinueAgent: opts.canContinue === true,
     agentId,
     agentType,
     prompt,
@@ -668,7 +742,8 @@ export function recoveryNote(history: readonly string[], model: string): string 
   return `[pi bridge: ${history.length === 1 ? 'one attempt' : `${history.length} attempts`} failed (${history.join('; ')}); the run was resumed in a fresh pi session and finished on ${model}.]`
 }
 
-const STDERR_NOISE = /^Warning: Extension package/
+// Lines pi prints on every run the bridge starts: nothing a failure is explained by.
+const STDERR_NOISE = /^Warning: (?:Extension package|No project session found with id)/
 
 /** The last `n` meaningful lines pi wrote to stderr. */
 export function stderrTail(stderr: string, n = 5): string[] {
@@ -733,6 +808,8 @@ export function failureMessage(opts: {
   history?: readonly string[]
   /** How to pick the run up by hand, when its pi session was kept. */
   resumeHint?: string
+  /** How the model continues the run (a SendMessage to its id), when its pi session was kept. */
+  continueHint?: string
 }): string {
   const { cause, agentType, model, elapsedMs, limits, tally } = opts
   const tries = (opts.history?.length ?? 0) + 1
@@ -744,7 +821,10 @@ export function failureMessage(opts: {
   switch (cause.kind) {
     case 'user':
       head = `The pi subagent ${who} was interrupted by the user (Esc) after ${ran}.`
-      hint = 'Ask the user before retrying; for long work use run_in_background, or pi through Bash in the background.'
+      hint =
+        opts.continueHint !== undefined
+          ? 'Its work so far is kept. Ask the user before continuing it or starting over; for long work use run_in_background.'
+          : 'Ask the user before retrying; for long work use run_in_background, or pi through Bash in the background.'
       break
     case 'watchdog':
       if (cause.watchdog === 'stall') {
@@ -765,7 +845,7 @@ export function failureMessage(opts: {
       head = `pi subagent ${who} failed with a provider/model error${after} after ${ran}: ${cause.message}`
       hint = isTransientError(cause.message)
         ? 'The provider looks overloaded or flaky. Retry later, add fallback models with /pi fallback add <provider/model>, or pick another model with /pi.'
-        : 'Check the model id and provider sign-in (pi auth check), or pick another model with /pi.'
+        : 'Check the model id and provider sign-in with /pi doctor, or pick another model with /pi.'
       break
     case 'exit':
       head = `pi subagent ${who} exited ${cause.signal !== null ? `on ${cause.signal}` : `with code ${String(cause.code)}`} after ${ran} without a final answer.`
@@ -773,7 +853,7 @@ export function failureMessage(opts: {
       break
     case 'spawn':
       head = `Could not run ${opts.piPath ?? 'pi'} for ${who}: ${cause.message}`
-      hint = 'Check that pi is installed and on PATH, or set the plugin option piPath.'
+      hint = 'Check that pi is installed and on PATH, or set the plugin option piPath; /pi doctor checks the setup.'
       break
   }
   const tokens = tally.input + tally.output + tally.cacheRead + tally.cacheWrite
@@ -783,16 +863,123 @@ export function failureMessage(opts: {
   ]
   const step = lastStep(tally)
   lines.push(`Last tool step: ${step ?? '(none)'}`)
-  const partial = tally.finalText.trim() !== '' ? tally.finalText : tally.tail
-  if (partial.trim() !== '') lines.push(`Partial answer so far: ${oneLine(partial, 600)}`)
+  // What the person stopped is theirs to read whole; other failures get a line of it.
+  if (cause.kind === 'user') {
+    const said = [tally.finalText.trim(), tally.draft.trim()].filter(t => t !== '')
+    if (said.length > 0) lines.push('What the agent had written so far:', clip(said.join('\n\n'), INTERRUPTED_MAX))
+  } else {
+    const partial = tally.finalText.trim() !== '' ? tally.finalText : tally.tail
+    if (partial.trim() !== '') lines.push(`Partial answer so far: ${oneLine(partial, 600)}`)
+  }
   if (opts.history !== undefined && opts.history.length > 0) {
     lines.push('Earlier attempts (each resumed in a fresh pi session):', ...opts.history.map(h => `  ${h}`))
   }
   const err = stderrTail(opts.stderr)
   if (err.length > 0) lines.push('pi stderr (last 5 lines):', ...err.map(l => `  ${l}`))
+  if (opts.continueHint !== undefined) lines.push(opts.continueHint)
   if (opts.resumeHint !== undefined) lines.push(opts.resumeHint)
   lines.push(hint)
   return lines.join('\n')
+}
+
+/** How much of an interrupted run's own words its message carries. */
+const INTERRUPTED_MAX = 8000
+
+function clip(text: string, max: number): string {
+  return text.length > max ? `…${text.slice(text.length - max)}` : text
+}
+
+// ---------------------------------------------------------------------------
+// Agents that stay reachable: follow-ups through SendMessage
+
+/** The ids the bridge gives its agents: `pi-` and twelve characters of a UUID. */
+export function isPiAgentId(to: string): boolean {
+  return /^pi-[0-9a-f-]{12}$/.test(to)
+}
+
+/**
+ * The agent a SendMessage recipient means: its id, or the `name` its Agent
+ * call gave it (the newest one, when the name was used again).
+ */
+export function findThread(threads: Readonly<Record<string, PiThread>>, to: string): PiThread | undefined {
+  const byId = threads[to]
+  if (byId !== undefined) return byId
+  return Object.values(threads)
+    .filter(t => t.name !== undefined && t.name === to)
+    .sort((a, b) => b.updatedAt - a.updatedAt)[0]
+}
+
+/** How many agents that are not running keep their pi session. */
+export const THREADS_KEPT = 20
+
+/**
+ * Keeps the agents that are running and the newest `keep` of the rest;
+ * `dropped` are the ones whose sessions can go.
+ */
+export function pruneThreads(
+  threads: Readonly<Record<string, PiThread>>,
+  keep = THREADS_KEPT,
+): { kept: Record<string, PiThread>; dropped: PiThread[] } {
+  const all = Object.values(threads)
+  const done = all.filter(t => t.status !== 'running').sort((a, b) => b.updatedAt - a.updatedAt)
+  const dropped = done.slice(keep)
+  const gone = new Set(dropped.map(t => t.agentId))
+  return { kept: Object.fromEntries(all.filter(t => !gone.has(t.agentId)).map(t => [t.agentId, t])), dropped }
+}
+
+/** What the model is told on how to continue an agent whose pi session is kept. */
+export function continueHintFor(agentId: string): string {
+  return `This agent's pi session is kept: SendMessage with to: "${agentId}" continues it where it stopped, with everything it has read and done so far. Its answer comes back as a task notification.`
+}
+
+/**
+ * What the model reads, beside the person's next prompt, about a run they
+ * interrupted. The interrupted call's own result says only that the call was
+ * rejected, whatever the bridge answers, so its report travels this way.
+ */
+export function interruptedNotice(description: string, report: string): string {
+  return [
+    `[pi bridge] The Agent call "${description}" had started before the user interrupted it. Its tool result says only that the call was rejected; this is what the pi subagent had done by then.`,
+    report,
+  ].join('\n')
+}
+
+/** Several messages that waited on a running agent, as the one prompt it gets next. */
+export function joinQueued(queue: readonly string[]): string {
+  return queue.length === 1 ? (queue[0] ?? '') : queue.map((m, i) => `Message ${i + 1}:\n${m}`).join('\n\n')
+}
+
+/** The message a background run or a follow-up ends with, as the session reads a finished task. */
+export function taskNotification(opts: {
+  /** `run`: the Agent call's own run; `reply`: a follow-up answering a SendMessage. */
+  kind: 'run' | 'reply'
+  agentId: string
+  agentType: string
+  description: string
+  /** The model the run finished on. */
+  model: string
+  /** Tool uses, tokens and time, as one phrase. */
+  meta: string
+  outputFile: string
+  /** The answer, with the bridge's notes; unset when the run failed. */
+  report?: string
+  error?: string
+  /** How to continue the agent, when its pi session is kept. */
+  continueHint?: string
+}): string {
+  const who = `${opts.agentId} (${opts.agentType}: "${opts.description}")`
+  if (opts.report === undefined) {
+    const head =
+      opts.kind === 'run' ? `Background pi subagent ${who} failed.` : `pi subagent ${who} failed while answering your message.`
+    // A failure's own message already says whether and how the agent can be continued.
+    return `<task-notification>\n${head} Output file: ${opts.outputFile}\n\n${opts.error ?? 'unknown error'}\n</task-notification>`
+  }
+  const head =
+    opts.kind === 'run'
+      ? `Background pi subagent ${who} completed on ${opts.model} (${opts.meta}).`
+      : `pi subagent ${who} answered your message on ${opts.model} (${opts.meta}).`
+  const tail = opts.continueHint !== undefined ? `\n\n${opts.continueHint}` : ''
+  return `<task-notification>\n${head} Output file: ${opts.outputFile}\n\n${opts.kind === 'run' ? 'Final report' : 'Reply'}:\n${opts.report}${tail}\n</task-notification>`
 }
 
 /**

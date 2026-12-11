@@ -26,7 +26,7 @@ or from a shell: `claude plugin install pi --marketplace tistaharahap/claude-to-
 
 For development, load it from a checkout: `claude --plugin-dir /path/to/claude-to-pi`.
 
-Requirements: `pi` on your `PATH` (or set the plugin's `piPath` option), with at least one provider signed in (`pi auth check --provider <name>`). Tested with pi 1.5.
+Requirements: `pi` on your `PATH` (or set the plugin's `piPath` option), with at least one provider signed in (`pi auth login <provider>`). `/pi doctor` checks all of it. Tested with pi 1.5 to 1.8.
 
 ## Using it
 
@@ -47,6 +47,20 @@ The `Agent` tool's own parameters still apply:
 - `model: "haiku" | "sonnet" | "opus" | "fable"` picks the pi model you mapped to that tier with `/pi tier`. Unmapped tiers use the default.
 - `effort: "low" … "max"` sets pi's `--thinking` level.
 - `run_in_background: true` returns right away. Progress streams to an output file Claude can read, and the final report comes back as a task notification when pi finishes. Some sessions' Agent tool has no `run_in_background`; see the `background` option below.
+
+## Following up
+
+A pi agent doesn't end with its report. Its pi session is kept, so Claude can send it a follow-up with the `SendMessage` tool, the way it continues one of its own subagents:
+
+> Ask that pi agent which of those call sites are covered by tests.
+
+- The Agent result carries the agent's id (`agentId: pi-…`). `SendMessage` with `to` set to that id (or to the `name` the Agent call gave the agent, in sessions whose Agent tool takes one) continues the same pi conversation: same model, tools and instructions, with everything the agent already read and did.
+- A follow-up runs in the background. The `SendMessage` call returns at once, and the agent's answer arrives as a task notification.
+- A message to an agent that is still running waits and is delivered when that run ends. Several waiting messages are delivered together.
+- A run that failed with work done, or that you interrupted, can be continued the same way ("carry on").
+- The newest 20 agents stay reachable, until the session ends. A message to one that is gone is refused, and says so.
+
+**Esc keeps the work.** Interrupting a foreground pi run stops pi but keeps its session. Claude Code gives the interrupted call a fixed "rejected" result, whatever a plugin answers. So the plugin hands Claude the rest (the agent's tool steps, everything it had written, and its id) as context with your next prompt. Say "continue it" and Claude sends the agent a message, or "start over" and it won't.
 
 ## Agent files on pi
 
@@ -86,7 +100,7 @@ Set these in the plugin's settings (`claude plugin configure pi`):
 | `piPath` | `pi` | The pi executable. |
 | `isolate` | `true` | Run pi with `--no-extensions --no-skills --no-prompt-templates --no-themes`. |
 | `background` | `auto` | `auto`: run in the background when the call sets `run_in_background: true`, or when this session's Agent tool has no `run_in_background` parameter; otherwise run in the foreground. `always`: every pi run is a background task. `never`: every pi run is in the foreground. |
-| `stallTimeoutSec` | `90` | A run that gets nothing from the model for this many seconds while pi waits on it counts as stalled: pi is stopped and the run resumes in a fresh pi session. Doubles on each retry. |
+| `stallTimeoutSec` | `90` | A run that gets nothing from the model for this many seconds while pi waits on it counts as stalled: pi is stopped and the run resumes in a fresh pi session. Doubles on each retry. The pause before one of pi's own retries isn't counted, and a compaction gets `idleTimeoutSec` when that is longer. |
 | `stallRetries` | `2` | How many times a stalled run (or one that hit a transient provider error: timeout, dropped stream, 429, 5xx) is resumed before it fails. Each `/pi fallback` model gets one retry of its own. `0` turns retrying off. |
 | `idleTimeoutSec` | `180` | Kill a run whose pi tool (a long build, a test suite) prints nothing for this many seconds. |
 | `maxRunMinutes` | `30` | Kill a run that is still going after this many minutes, retries included. |
@@ -101,6 +115,7 @@ The plugin also ships two skills. `creating-pi-agents` designs new pi agent file
 | --- | --- |
 | `/pi` | Opens the model picker: filter pi's model list, choose a thinking level, and set the default, a tier, or an agent file's model. |
 | `/pi status` | Shows which models the pi agent types and pi agent files use. |
+| `/pi doctor` | Checks the setup: that pi runs, its version, and for every model named (default, tiers, fallbacks, agent files) that its provider is signed in and pi lists the model. Each problem comes with its fix. |
 | `/pi model openai/gpt-5.5:high` | Sets the default for `pi:agent` and `pi:explore` (`/pi model reset` goes back to pi's own default). |
 | `/pi openrouter/qwen/qwen3-coder` | Shorthand for `/pi model …`. |
 | `/pi tier haiku openai/gpt-5.4-mini` | Calls with `model: "haiku"` on `pi:agent`/`pi:explore` run that model. |
@@ -109,6 +124,23 @@ The plugin also ships two skills. `creating-pi-agents` designs new pi agent file
 | `/pi fallback add openai/gpt-5.4-mini` | Adds a fallback model for stalled runs (`rm <ref>`, `clear`, `list`). |
 
 Model references use `provider/model[:thinking]`, the same format as `pi --model`. Settings persist across sessions. The status line shows the current default (`π openai/gpt-5.5`).
+
+`/pi doctor` prints one line per check:
+
+```
+pi executable
+  ✓ pi 1.8.0
+Models
+  ✗ openai/gpt-5.5 (default, agent reviewer): provider openai is not signed in (credentials_not_configured)
+      → pi auth login openai
+  ✓ openrouter/qwen/qwen3-coder (tier haiku)
+This session
+  ✓ SendMessage is here: a finished pi agent can be continued with a message to its id
+  ✓ background: "auto" (a pi run goes to the background when the call asks for it)
+1 problem to look at.
+```
+
+The plugin also looks at pi once when a session starts, and says so if pi doesn't run or is older than 1.5.
 
 ## Stalled providers (OpenRouter)
 
@@ -120,7 +152,9 @@ OpenRouter forwards each request to one of several upstream providers, and now a
 4. **It can switch models.** The first retry keeps the model. Later retries move through the models you added with `/pi fallback add <ref>`, keeping the run's thinking level unless the fallback sets its own.
 5. **Transient errors count too.** Timeouts, dropped streams, 429s and 5xx errors that pi itself gave up on are retried the same way. Errors such as an unknown model, a 401 or a bad request are not.
 
-The live row shows `⟳ provider stalled · retry 1/2` while a retry runs. The final report ends with a one-line note listing the failed attempts and the model the run finished on, so Claude (and you) can see it happened. If every retry fails, the error lists each attempt and keeps the pi session, with the command to inspect or continue it by hand. Successful runs delete their session folder.
+6. **pi's own pauses don't count.** pi retries a failed request by itself after a pause, and compacts a long conversation with one request that streams nothing. The pause pi announces is not counted as silence, and a compaction gets the longer `idleTimeoutSec`. The live row says which is going on (`⟳ pi is compacting its context`).
+
+The live row shows `⟳ provider stalled · retry 1/2` while a retry runs. The final report ends with a one-line note listing the failed attempts and the model the run finished on, so Claude (and you) can see it happened. If every retry fails, the error lists each attempt and keeps the pi session, with how to continue it: a `SendMessage` to the agent, or the command to do it by hand. Session folders live in the temp directory: a finished agent's is removed when the Claude Code session ends, a failed or interrupted one's is left for you.
 
 To make stalls rarer in the first place, tell OpenRouter how to pick upstream providers. pi passes `openRouterRouting` through as OpenRouter's [provider routing preferences](https://openrouter.ai/docs/guides/routing/provider-selection). In `~/.pi/agent/models.json`:
 
@@ -138,15 +172,16 @@ To make stalls rarer in the first place, tell OpenRouter how to pick upstream pr
 
 ## How it works
 
-The plugin is a Claude Code hooks module (`hooks/register.tsx`). The pure logic (argv, the event stream, the background decision, watchdogs, error messages) lives in `hooks/pi.ts`.
+The plugin is a Claude Code hooks module (`hooks/register.tsx`). The pure logic (argv, the event stream, the background decision, watchdogs, error messages, which agent a message means) lives in `hooks/pi.ts`, and the checks behind `/pi doctor` in `hooks/doctor.ts`.
 
 1. **Agent types.** `$.agent.register` declares `pi:agent` and `pi:explore`, so they appear in Claude's agent listing like built-in agent types. Agent files are Claude Code's own: it lists them itself.
 2. **Dispatch.** A `tool.call` hook on `Agent` handles every `pi:*` call and every call whose agent file has a `pi:` model. It finds that file the way Claude Code does (the project's folders closest first, then `~/.claude/agents/`, with `agent.offer` telling it which scope the listed agent came from), maps its fields onto pi's flags, and decides foreground or background (the `background` option). It then runs `pi --print --mode json --session-dir <temp> …` through `$.process.spawn` and folds pi's JSON event stream into a run tally (tool calls, tokens, cost, the final message). An `agent.spawn` hook refuses pi agents started any other way.
-3. **Result.** A foreground run returns a real `Agent` `completed` record (`resolvedModel: "pi:<provider>/<model>"`, token usage, tool stats), so Claude Code treats the report like any other subagent's. A background run returns `async_launched` with an `outputFile` at once, writes progress to that file every few seconds, and submits a `<task-notification>` with the final report (or the error) when pi ends.
+3. **Result.** A foreground run returns a real `Agent` `completed` record (`resolvedModel: "pi:<provider>/<model>"`, token usage, tool stats, `canContinueAgent`), so Claude Code treats the report like any other subagent's. A background run returns `async_launched` with an `outputFile` at once, writes progress to that file every few seconds, and submits a `<task-notification>` with the final report (or the error) when pi ends.
 4. **Live row.** A `ui.render` hook on the `Agent` tool row draws pi's tool calls, tokens, cost and elapsed time while a foreground run is in progress. The row redraws at least once a second even when pi prints nothing (a long model turn with no tool calls), so the elapsed time keeps ticking. Once the run finishes, the native row takes over.
 5. **Watchdogs.** On the same one-second beat the bridge checks three limits: no pi JSON event while pi waits on the model for `stallTimeoutSec` (default 90 s), no event while a pi tool runs for `idleTimeoutSec` (default 180 s), and a wall-clock cap of `maxRunMinutes` (default 30 min). A stall, or a transient provider error, is retried by forking the run's pi session (see [Stalled providers](#stalled-providers-openrouter)). Anything else, or a stall that outlasts the retries, kills pi and returns an error with the model, the elapsed time, the partial tally, the last tool step, the earlier attempts and the last 5 lines of pi's stderr. A stuck run never just hangs.
 6. **Errors.** The error says which way the run ended: interrupted by the user (Esc), stopped by a watchdog (stall, idle or wall-clock), a provider/model error from pi (unknown model, 4xx, rate limits), a bad pi exit, or pi not starting at all. Each comes with a hint on what to do next.
-7. **Esc** interrupts a foreground run and kills the pi process.
+7. **Esc** interrupts a foreground run and kills the pi process. The run's session is kept, and a `prompt.submit` hook attaches what the agent had done to your next prompt as context for Claude.
+8. **Follow-ups.** A `session.send` hook answers a `SendMessage` addressed to a pi agent. It runs `pi --session-id <the agent's session>` with the message as the prompt, in the background, and reports back with a `<task-notification>`. Messages to anyone else pass through untouched.
 
 By default pi runs isolated (`--no-extensions --no-skills --no-prompt-templates --no-themes`) so packages you use in interactive pi don't hijack subagent runs. pi's built-in MCP support is loaded back by name (`-e builtin:mcp -e builtin:codemode -e builtin:tool-search`) for runs that may use MCP, and turned off with `--no-mcp` for the rest. pi still reads `AGENTS.md`/`CLAUDE.md` unless the agent file sets `omitClaudeMd`. Turn isolation off with the `isolate` option.
 
@@ -155,10 +190,11 @@ By default pi runs isolated (`--no-extensions --no-skills --no-prompt-templates 
 - pi runs its own tools, so **Claude Code's permission prompts don't apply inside a pi subagent**, and an agent file's `permissionMode` and `hooks` are not applied. Use `pi:explore`, or an agent file whose `tools` are read-only (`Read, Grep, Glob`), when you want a run that can't change anything. This matters more for background runs, which nobody watches, and for agent files that come with a repository you cloned.
 - A foreground pi call blocks Claude's turn until pi finishes, and parallel foreground calls block it until the slowest one ends. The live rows keep ticking, but for long work prefer background runs.
 - With `background: "auto"`, a session whose Agent tool lacks `run_in_background` runs **every** pi call in the background, short ones included. That costs an extra round trip for a quick lookup. Set `background: "never"` to opt out.
+- A follow-up always runs in the background and answers through a task notification, even when the first run was in the foreground. A session without the `SendMessage` tool can't send one (`/pi doctor` says whether it's there).
 - The stall watchdog can stop a model that legitimately thinks in silence for more than 90 s. The run is resumed rather than lost, and each retry waits twice as long, but the silent thinking is redone. Raise `stallTimeoutSec` for such models.
 - A resumed run starts a new pi session, so the provider's prompt cache starts cold and the retry re-reads the conversation so far. A tool call that was cut off has no result in the session; pi tells the model, which checks its effect before running it again.
 - Background runs aren't tied to Esc. Only the watchdogs (or the session ending) stop them.
-- `isolation: "worktree"` and `SendMessage` follow-ups aren't supported for pi agents.
+- `isolation: "worktree"` isn't supported for pi agents.
 - An agent file's `mcpServers` isn't applied: pi agents use pi's own MCP servers (`pi mcp add`).
 - A pi agent file only runs through the Agent tool: workflows, teammates and `claude --agent` can't run it on pi.
 - `pi --list-models` only lists providers pi can see. Sign in with pi first.
@@ -170,4 +206,10 @@ claude plugin validate .
 claude plugin test .
 ```
 
-Tests live in `tests/`. `tests/pi.test.ts` covers the pure logic: stream, argv, options, the background decision, watchdogs and failure messages. `tests/agents.test.ts` covers agent files: frontmatter, the field and tool mapping, which file wins, and the files `/pi profile` writes. `tests/register.test.tsx` drives the hooks against the engine's test kit, with fake `pi` processes behind `process.spawn` on a mocked clock (slow, silent, hung, stalled-then-resumed, failing-over and parallel runs) and agent files in an in-memory file system.
+Tests live in `tests/`. `tests/pi.test.ts` covers the pure logic: stream, argv, options, the background decision, watchdogs and failure messages. `tests/agents.test.ts` covers agent files: frontmatter, the field and tool mapping, which file wins, and the files `/pi profile` writes. `tests/doctor.test.ts` covers the checks behind `/pi doctor`. `tests/register.test.tsx` drives the hooks against the engine's test kit, with fake `pi` processes behind `process.spawn` on a mocked clock (slow, silent, hung, stalled-then-resumed, failing-over, compacting and parallel runs, follow-ups and queued messages) and agent files in an in-memory file system.
+
+CI runs both commands on every push and pull request. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE)

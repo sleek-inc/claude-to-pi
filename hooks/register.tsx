@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { PiAgentSummary, PiModel, PiPicker, PiRun, PiSettings } from '../types'
+import type { PiAgentSummary, PiModel, PiPicker, PiRun, PiSettings, PiThread } from '../types'
 import {
   type AgentFile,
   type AgentScope,
@@ -21,6 +21,17 @@ import {
   thinkingOf,
 } from './agents'
 import {
+  type AuthState,
+  type Check,
+  modelCheck,
+  modelsInUse,
+  parseAuthCheck,
+  parseVersion,
+  providersOf,
+  renderDoctor,
+  versionCheck,
+} from './doctor'
+import {
   BUILTIN_AGENTS,
   EMPTY_SETTINGS,
   THINKING_LEVELS,
@@ -32,15 +43,21 @@ import {
   beginAttempt,
   buildArgv,
   classifyEnd,
+  continueHintFor,
   decideBackground,
   failureMessage,
   filterModels,
+  findThread,
   formatCost,
   formatDuration,
   formatModel,
   formatTokens,
   hostExposesBackground,
+  interruptedNotice,
+  isPiAgentId,
   isRetryable,
+  THREADS_KEPT,
+  joinQueued,
   isValidProfileName,
   newTally,
   parseLine,
@@ -48,18 +65,22 @@ import {
   parseModelRef,
   planRun,
   profileDescription,
+  pruneThreads,
+  quietMsOf,
   readOptions,
   recoveryNote,
   resolveHostExposes,
   retryBudget,
   retryModel,
   shouldDrawLiveRow,
+  silenceLimit,
   stallLimitFor,
   type FailureCause,
   type RunLimits,
   type RunPlan,
   type RunTally,
   takeLines,
+  taskNotification,
   viewOf,
   watchdogCheck,
   withEffort,
@@ -80,7 +101,9 @@ const settingsAtom = atom({ plugin: 'pi', key: 'settings' } as const, EMPTY_SETT
 })
 const runsAtom = atom({ plugin: 'pi', key: 'runs' } as const, {}, { shape: 'runs-3' })
 // What the host's Agent tool offers, read off its full description.
-const hostAtom = atom({ plugin: 'pi', key: 'host' } as const, {}, { shape: 'host-1' })
+const hostAtom = atom({ plugin: 'pi', key: 'host' } as const, {}, { shape: 'host-2' })
+// The pi agents whose pi session is kept, so a SendMessage continues them.
+const threadsAtom = atom({ plugin: 'pi', key: 'threads' } as const, {}, { shape: 'threads-1' })
 const pickerAtom = atom(
   { plugin: 'pi', key: 'picker' } as const,
   { filter: '', thinking: 'inherit', target: 'default', models: [], isLoading: false },
@@ -405,6 +428,109 @@ function currentFor(s: PiSettings, agents: readonly PiAgentSummary[], target: st
   return agents.find(a => `agent:${a.path}` === target)?.model
 }
 
+// ------------------------------------------------------------------ doctor
+
+/** The version of the pi executable, or why it did not run. */
+async function readPiVersion($: $, piPath: string): Promise<{ version?: string; error?: string }> {
+  try {
+    const out = await $.process.run([piPath, '--version'], { timeoutMs: 15_000 })
+    const version = parseVersion(out.stdout) ?? parseVersion(out.stderr)
+    if (version !== undefined) return { version }
+    return { error: out.stderr.trim().split('\n').pop() || `exit code ${String(out.exitCode)}` }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/**
+ * Looks at pi once as the session starts, so a missing or old pi is said up
+ * front and not by the first run that fails. Quiet when all is well.
+ */
+async function checkPiAtStart($: $, piPath: string): Promise<void> {
+  try {
+    const { version, error } = await readPiVersion($, piPath)
+    const host = await read($, hostAtom)
+    if (host.piVersion !== version) {
+      await update($, hostAtom, h => {
+        const { piVersion: _, ...rest } = h
+        return version !== undefined ? { ...rest, piVersion: version } : rest
+      })
+    }
+    const check = versionCheck(version, piPath, error)
+    if (check.level !== 'ok') $.ui.toast(`pi plugin: ${check.text}. Run /pi doctor.`)
+  } catch {
+    // Only a heads-up: a run that fails says the same, with the reason.
+  }
+}
+
+/** Checks pi, its version, and every model the setup names; the text `/pi doctor` prints. */
+async function runDoctor($: $, piPath: string, s: PiSettings, mode: string): Promise<string> {
+  const { version, error } = await readPiVersion($, piPath)
+  const piCheck = versionCheck(version, piPath, error)
+  const agents = await refreshAgents($).catch(() => [] as PiAgentSummary[])
+  const uses = modelsInUse(s, agents)
+  const models: Check[] = []
+  if (version !== undefined) {
+    let rows: Awaited<ReturnType<typeof parseModelList>> | undefined
+    try {
+      const out = await $.process.run([piPath, '--list-models', '--offline'], { timeoutMs: 60_000 })
+      const listed = parseModelList(out.stdout)
+      if (listed.length > 0) rows = listed
+    } catch {
+      rows = undefined
+    }
+    const auth: Record<string, AuthState> = {}
+    await Promise.all(
+      providersOf(uses).map(async provider => {
+        try {
+          const out = await $.process.run([piPath, 'auth', 'check', '--provider', provider, '--json'], { timeoutMs: 30_000 })
+          auth[provider] = parseAuthCheck(out.stdout)
+        } catch {
+          auth[provider] = { status: 'unknown' }
+        }
+      }),
+    )
+    if (s.defaultModel === undefined) {
+      models.push({ level: 'ok', text: 'pi:agent and pi:explore use pi’s own default model (set another with /pi)' })
+    }
+    for (const use of uses) models.push(modelCheck(use, rows, auth))
+    if (rows === undefined) {
+      models.push({
+        level: 'warn',
+        text: 'pi listed no models: no provider is signed in',
+        fix: 'pi auth login <provider>',
+      })
+    }
+  }
+  const session: Check[] = []
+  try {
+    const tools = await $.tool.list()
+    session.push(
+      tools.some(t => t.name === 'SendMessage')
+        ? { level: 'ok', text: 'SendMessage is here: a finished pi agent can be continued with a message to its id' }
+        : { level: 'warn', text: 'No SendMessage tool in this session: pi agents run, but cannot be sent follow-ups' },
+    )
+  } catch {
+    // The tool list is a nicety here.
+  }
+  const exposes = await agentExposesBackground($)
+  session.push({
+    level: 'ok',
+    text: `background: "${mode}"${
+      mode === 'auto'
+        ? exposes === false
+          ? ' (this session’s Agent tool has no run_in_background, so every pi run goes to the background)'
+          : ' (a pi run goes to the background when the call asks for it)'
+        : ''
+    }`,
+  })
+  return renderDoctor([
+    { title: 'pi executable', checks: [piCheck] },
+    { title: 'Models', checks: models },
+    { title: 'This session', checks: session },
+  ])
+}
+
 /** One pi subagent run: what to run and where its live row is kept. */
 type PiJob = {
   piPath: string
@@ -421,6 +547,8 @@ type PiJob = {
   agentId: string
   /** Where this run's pi sessions live, so a stalled attempt can be resumed. */
   sessionDir: string
+  /** The pi session a follow-up continues; unset for an Agent call's own run. */
+  continueSession?: string
 }
 
 type PiOutcome = {
@@ -434,6 +562,8 @@ type PiOutcome = {
   durationMs: number
   /** Set when the run was stopped at its agent file's maxTurns. */
   turnCapped?: number
+  /** The pi session that holds the conversation now, when there is one to continue. */
+  sessionId?: string
 }
 
 /** The lines a finished run's report ends with: recovery, a turn cap, fields pi did not apply. */
@@ -455,6 +585,8 @@ type AttemptEnd = {
   exit?: { code: number | null; signal: string | null }
   spawnError?: string
   watchdog?: WatchdogKind
+  /** The silence the stall watchdog allowed when it fired. */
+  silenceMs?: number
   /** The run reached its maxTurns and was stopped there. */
   turnCapped?: boolean
 }
@@ -471,6 +603,12 @@ type AttemptEnd = {
  * usually another upstream provider). Each retry doubles the stall limit;
  * later retries move to the fallback models. A hung tool, the wall clock,
  * Esc and other errors end the run with a named error.
+ *
+ * pi's own pauses are not stalls: the wait it announces ahead of a retry of
+ * its own is not counted, and a compaction gets the longer of the two limits.
+ *
+ * The run's pi sessions are left in place: the outcome names the one that
+ * holds the conversation, and the caller keeps or removes the folder.
  */
 async function runPi(
   $: $,
@@ -508,7 +646,8 @@ async function runPi(
         ...viewOf(base, tally),
         status: hasOutput ? ('running' as const) : ('starting' as const),
         updatedAt: now,
-        ...(notice !== undefined ? { notice } : {}),
+        // What pi says it is doing now (a retry of its own, a compaction) over the bridge's last retry.
+        ...((tally.activity ?? notice) !== undefined ? { notice: tally.activity ?? notice } : {}),
       },
     }))
     if (onProgress !== undefined) await onProgress(tally, history)
@@ -530,15 +669,17 @@ async function runPi(
         if (got === 'tick') {
           tick = undefined
           const now = await $.clock.now()
+          const silenceMs = silenceLimit(tally, stallMs, job.limits)
           end.watchdog = watchdogCheck({
             now,
             startedAt,
             lastEventAt,
             limits: job.limits,
             isToolRunning: tally.openTools.length > 0,
-            stallMs,
+            stallMs: silenceMs,
           })
           if (end.watchdog !== undefined) {
+            end.silenceMs = silenceMs
             // Ending the stream kills pi. Don't wait on it: a hung child may
             // never answer the pull still pending.
             pull.catch(() => {})
@@ -562,6 +703,7 @@ async function runPi(
         const { lines, rest } = takeLines(buffer + chunk.text)
         buffer = rest
         let sawEvent = false
+        let quietMs = 0
         for (const line of lines) {
           const ev = parseLine(line)
           if (ev === undefined) continue
@@ -572,9 +714,11 @@ async function runPi(
           }
           applyEvent(tally, ev)
           sawEvent = true
+          quietMs = quietMsOf(ev)
         }
         const now = await $.clock.now()
-        if (sawEvent) lastEventAt = now
+        // The silence clock starts once the pause pi announced is over.
+        if (sawEvent) lastEventAt = now + quietMs
         if (end.turnCapped === true) {
           pull.catch(() => {})
           void Promise.resolve(iter.return?.({ code: null, signal: 'SIGTERM' })).catch(() => {})
@@ -599,6 +743,8 @@ async function runPi(
   let model = job.plan.model
   // The session the next attempt forks: the last one that holds messages.
   let resumeFrom: string | undefined
+  // The session that holds the conversation once the run is over.
+  let kept = job.continueSession
   let cause: FailureCause | undefined
   let turnCapped: number | undefined
   let stallMs = stallLimitFor(job.limits, 0)
@@ -611,10 +757,17 @@ async function runPi(
       plan: { ...job.plan, ...(model !== undefined ? { model } : {}) },
       prompt: isResume ? CONTINUE_PROMPT : job.prompt,
       isolate: job.isolate,
-      session: isResume ? { dir: job.sessionDir, fork: resumeFrom } : { dir: job.sessionDir, id: crypto.randomUUID() },
+      session: isResume
+        ? { dir: job.sessionDir, fork: resumeFrom }
+        : { dir: job.sessionDir, id: job.continueSession ?? crypto.randomUUID() },
     })
     beginAttempt(tally)
     const end = await attempt(argv, stallMs)
+    if (end.silenceMs !== undefined) stallMs = end.silenceMs
+    // A follow-up's session held messages before this attempt; a new one only once pi wrote some.
+    if (tally.sessionId !== undefined && (isResume || tally.sawMessage || tally.sessionId === job.continueSession)) {
+      kept = tally.sessionId
+    }
     if (end.turnCapped === true) {
       cause = undefined
       turnCapped = job.plan.maxTurns
@@ -657,9 +810,10 @@ async function runPi(
           piPath: job.piPath,
           stallMs,
           history,
-          ...(resumeFrom !== undefined && cause.kind !== 'user'
+          ...(kept !== undefined ? { continueHint: continueHintFor(job.agentId) } : {}),
+          ...(kept !== undefined && cause.kind !== 'user'
             ? {
-                resumeHint: `pi's session is kept: inspect or continue it with \`${job.piPath} --session-dir ${job.sessionDir} --fork ${resumeFrom}\`.`,
+                resumeHint: `By hand: inspect or continue it with \`${job.piPath} --session-dir ${job.sessionDir} --fork ${kept}\`.`,
               }
             : {}),
         })
@@ -669,25 +823,24 @@ async function runPi(
     ...runs,
     [job.runKey]: { ...viewOf(base, tally), status, endedAt, ...(error !== undefined ? { error } : {}) },
   }))
-  // A finished run's sessions are of no further use; a failed run's are kept
-  // so the person can pick the work up (the error says how).
-  if (cause === undefined || cause.kind === 'user') await removeDir($, job.sessionDir)
   return {
     tally,
     durationMs,
     history,
     ...(cause !== undefined ? { cause, error } : {}),
     ...(turnCapped !== undefined ? { turnCapped } : {}),
+    ...(kept !== undefined ? { sessionId: kept } : {}),
   }
 }
 
-/** Removes a run's own session folder; best effort (the OS cleans temp anyway). */
-async function removeDir($: $, dir: string): Promise<void> {
-  if (!/\/claude-pi\/sessions\/pi-[\w-]+$/.test(dir)) return
+/** Removes runs' own session folders; best effort (the OS cleans temp anyway). */
+async function removeDirs($: $, dirs: readonly string[], timeoutMs = 10_000): Promise<void> {
+  const own = dirs.filter(dir => /\/claude-pi\/sessions\/pi-[\w-]+$/.test(dir))
+  if (own.length === 0) return
   try {
-    await $.process.run(['rm', '-rf', dir], { timeoutMs: 10_000 })
+    await $.process.run(['rm', '-rf', '--', ...own], { timeoutMs })
   } catch {
-    // Not fatal: the folder sits in the temp directory.
+    // Not fatal: the folders sit in the temp directory.
   }
 }
 
@@ -735,9 +888,135 @@ function progressReport(job: PiJob, tally: RunTally, history: readonly string[],
   ].join('\n')
 }
 
-/** A background pi subagent: progress goes to its output file, and its end
- * comes back to the session as a message, the way a background task's does. */
-async function runInBackground($: $, job: PiJob, outputFile: string): Promise<void> {
+/** What keeping agents reachable needs from the module that runs them. */
+type Threads = {
+  /**
+   * This load of the module. An agent the state calls running under another
+   * load's name was left behind by a reload: its pi process is gone.
+   */
+  instance: string
+  /** Builds the job that continues an agent with one more message. */
+  followUp: (thread: PiThread, text: string) => PiJob
+}
+
+/** Records the agent an Agent call starts, as running. */
+async function openThread(
+  $: $,
+  th: Threads,
+  job: PiJob,
+  outputFile: string,
+  fallbacks: readonly PiModel[],
+  name?: string,
+): Promise<void> {
+  const now = await $.clock.now()
+  await update($, threadsAtom, threads => ({
+    ...threads,
+    [job.agentId]: {
+      agentId: job.agentId,
+      agentType: job.plan.agentType,
+      ...(name !== undefined && name !== '' ? { name } : {}),
+      description: job.description,
+      plan: job.plan,
+      ...(fallbacks.length > 0 ? { fallbacks: [...fallbacks] } : {}),
+      sessionDir: job.sessionDir,
+      outputFile,
+      status: 'running' as const,
+      runner: th.instance,
+      queue: [],
+      runs: 1,
+      updatedAt: now,
+    },
+  }))
+}
+
+/** Whether a pi process of this load of the module is at work for the agent. */
+function isRunning(th: Threads, thread: PiThread): boolean {
+  return thread.status === 'running' && thread.runner === th.instance
+}
+
+/** Marks an agent whose run could not be seen through as failed, so it is not waited on. */
+async function abandonThread($: $, th: Threads, agentId: string): Promise<void> {
+  try {
+    await update($, threadsAtom, threads => {
+      const was = threads[agentId]
+      return was === undefined || !isRunning(th, was) ? threads : { ...threads, [agentId]: { ...was, status: 'failed' as const } }
+    })
+  } catch {
+    // Nothing more to do: a later message to it starts a run of its own.
+  }
+}
+
+/**
+ * Records how an agent's run ended. With a pi session to continue, the agent
+ * stays reachable; without one it is forgotten and its folder removed.
+ * Messages that waited on the run become its next one (`next`), and the agent
+ * stays running. Agents past the newest few lose their sessions.
+ */
+async function settleThread(
+  $: $,
+  th: Threads,
+  job: PiJob,
+  out: PiOutcome,
+): Promise<{ thread?: PiThread; next?: string }> {
+  const now = await $.clock.now()
+  const status: PiThread['status'] =
+    out.cause === undefined ? 'idle' : out.cause.kind === 'user' ? 'interrupted' : 'failed'
+  // The state is written compare-and-set, so this may run again: it only fills the box.
+  const box: { thread?: PiThread; next?: string; gone: string[] } = { gone: [] }
+  await update($, threadsAtom, threads => {
+    box.thread = undefined
+    box.next = undefined
+    box.gone = []
+    const { [job.agentId]: was, ...others } = threads
+    let all: Record<string, PiThread> = others
+    if (was === undefined || out.sessionId === undefined) {
+      box.gone.push(job.sessionDir)
+    } else if (was.queue.length > 0) {
+      box.next = joinQueued(was.queue)
+      box.thread = { ...was, sessionId: out.sessionId, status: 'running', runner: th.instance, queue: [], runs: was.runs + 1, updatedAt: now }
+      all = { ...others, [job.agentId]: box.thread }
+    } else {
+      box.thread = {
+        ...was,
+        sessionId: out.sessionId,
+        status,
+        updatedAt: now,
+        // The model reads nothing of an interrupted call's answer: it is told with the next prompt.
+        ...(status === 'interrupted' && out.error !== undefined ? { untold: interruptedNotice(job.description, out.error) } : {}),
+      }
+      all = { ...others, [job.agentId]: box.thread }
+    }
+    const pruned = pruneThreads(all)
+    box.gone.push(...pruned.dropped.map(t => t.sessionDir))
+    return pruned.kept
+  })
+  await removeDirs($, box.gone)
+  return { ...(box.thread !== undefined ? { thread: box.thread } : {}), ...(box.next !== undefined ? { next: box.next } : {}) }
+}
+
+/**
+ * Continues an agent's pi session with one more message, in the background.
+ * The agent is already marked running (by the send, or by the run that ended).
+ */
+function launchFollowUp($: $, th: Threads, thread: PiThread, text: string): void {
+  const job = th.followUp(thread, text)
+  void (async () => {
+    await $.fs
+      .write(thread.outputFile, `# ${thread.agentType}: ${thread.description}\n\nContinuing the agent's pi session with a new message.\n`)
+      .catch(() => {})
+    await runInBackground($, th, job, thread.outputFile, 'reply')
+  })().catch(err => {
+    void abandonThread($, th, thread.agentId)
+    $.ui.toast(`${thread.agentType} failed to report back: ${String(err)}`)
+  })
+}
+
+/**
+ * A background pi subagent: progress goes to its output file, and its end
+ * comes back to the session as a message, the way a background task's does.
+ * `run` is an Agent call's own run; `reply` a follow-up answering a SendMessage.
+ */
+async function runInBackground($: $, th: Threads, job: PiJob, outputFile: string, kind: 'run' | 'reply'): Promise<void> {
   let lastWrite = 0
   const out = await runPi($, job, undefined, async (tally, history) => {
     const now = Date.now()
@@ -745,19 +1024,31 @@ async function runInBackground($: $, job: PiJob, outputFile: string): Promise<vo
     lastWrite = now
     await $.fs.write(outputFile, progressReport(job, tally, history, '## Status\nRunning…'))
   })
+  const { thread, next } = await settleThread($, th, job, out)
   const ok = out.error === undefined
   const ranOn = out.tally.models[out.tally.models.length - 1] ?? formatModel(job.plan.model)
   const note = reportNote(job, out)
+  const report = `${out.tally.finalText}${note !== undefined ? `\n\n${note}` : ''}`
   const final = ok
-    ? `## Final report\n\n${out.tally.finalText}${note !== undefined ? `\n\n${note}` : ''}`
+    ? `## ${kind === 'run' ? 'Final report' : 'Reply'}\n\n${report}`
     : `## Failed\n\n${out.error ?? 'unknown error'}`
   await $.fs.write(outputFile, progressReport(job, out.tally, out.history, final))
+  // Messages that waited on this run go to the agent now; this run's own report follows.
+  if (thread !== undefined && next !== undefined) launchFollowUp($, th, thread, next)
   const meta = `${out.tally.toolCount} tool uses, ${formatTokens(out.tally.input + out.tally.output + out.tally.cacheRead + out.tally.cacheWrite)} tokens, ${formatDuration(out.durationMs)}`
-  $.ui.toast(`${job.plan.agentType} ${ok ? 'finished' : 'failed'}: ${job.description}`)
+  $.ui.toast(`${job.plan.agentType} ${ok ? (kind === 'run' ? 'finished' : 'replied') : 'failed'}: ${job.description}`)
   await $.prompt.submit({
-    text: ok
-      ? `<task-notification>\nBackground pi subagent ${job.agentId} (${job.plan.agentType}: "${job.description}") completed on ${ranOn} (${meta}). Output file: ${outputFile}\n\nFinal report:\n${out.tally.finalText}${note !== undefined ? `\n\n${note}` : ''}\n</task-notification>`
-      : `<task-notification>\nBackground pi subagent ${job.agentId} (${job.plan.agentType}: "${job.description}") failed. Output file: ${outputFile}\n\n${out.error ?? 'unknown error'}\n</task-notification>`,
+    text: taskNotification({
+      kind,
+      agentId: job.agentId,
+      agentType: job.plan.agentType,
+      description: job.description,
+      model: ranOn,
+      meta,
+      outputFile,
+      ...(ok ? { report } : { error: out.error ?? 'unknown error' }),
+      ...(thread !== undefined ? { continueHint: continueHintFor(job.agentId) } : {}),
+    }),
   })
 }
 
@@ -769,6 +1060,26 @@ export const register: Register = (on, options) => {
   // Agent calls this bridge answers, so its error handler knows them.
   const claimed = new Set<string>()
 
+  // The agents this module has a pi process running for, and how one is continued.
+  const threads: Threads = {
+    instance: crypto.randomUUID(),
+    followUp: (thread, text) => ({
+      piPath,
+      isolate,
+      limits,
+      retries,
+      fallbacks: thread.fallbacks ?? [],
+      plan: thread.plan,
+      prompt: text,
+      description: thread.description,
+      // No Agent row shows a follow-up; the key only keeps its tally apart.
+      runKey: `${thread.agentId}#${thread.runs}`,
+      agentId: thread.agentId,
+      sessionDir: thread.sessionDir,
+      ...(thread.sessionId !== undefined ? { continueSession: thread.sessionId } : {}),
+    }),
+  }
+
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     let s = normalizeSettings(await $.store.get(STORE_KEY))
@@ -776,8 +1087,8 @@ export const register: Register = (on, options) => {
     showStatus($, s)
     await $.command.register({
       name: 'pi',
-      description: 'Choose the pi provider/model for pi subagents, map tiers, write pi agent files',
-      argumentHint: '[status | model <provider/model[:thinking]> | tier <haiku|sonnet|opus|fable> <ref> | profile add|rm|list | fallback add|rm|clear|list | models [search]]',
+      description: 'Choose the pi provider/model for pi subagents, map tiers, write pi agent files, check the setup',
+      argumentHint: '[status | doctor | model <provider/model[:thinking]> | tier <haiku|sonnet|opus|fable> <ref> | profile add|rm|list | fallback add|rm|clear|list | models [search]]',
       immediate: true,
     })
     await registerAgents($, s)
@@ -787,6 +1098,8 @@ export const register: Register = (on, options) => {
     } catch (err) {
       $.ui.log(`pi: could not read agent files: ${String(err)}`, { to: 'debug' })
     }
+    // Not waited on: the session does not start later for it.
+    void checkPiAtStart($, piPath)
     return started
   })
 
@@ -853,11 +1166,13 @@ export const register: Register = (on, options) => {
       flag,
       background === 'auto' && flag === undefined ? await agentExposesBackground($) : undefined,
     )
+    // Where a background run, and any follow-up to this agent, writes its progress.
+    const outputFile = `${tmp}/claude-pi/${job.agentId}.md`
+    await openThread($, threads, job, outputFile, settings.fallbacks ?? [], (e as { name?: string }).name)
     if (mode.background) {
-      const dir = `${tmp}/claude-pi`
-      const outputFile = `${dir}/${job.agentId}.md`
       await $.fs.write(outputFile, `# ${plan.agentType}: ${e.description}\n\nStarting pi (${formatModel(plan.model)}) in the background: ${mode.reason}.\n`)
-      void runInBackground($, job, outputFile).catch(err => {
+      void runInBackground($, threads, job, outputFile, 'run').catch(err => {
+        void abandonThread($, threads, job.agentId)
         $.ui.toast(`${plan.agentType} failed to report back: ${String(err)}`)
       })
       return {
@@ -869,13 +1184,19 @@ export const register: Register = (on, options) => {
           prompt: e.prompt,
           outputFile,
           canReadOutputFile: true,
-          canContinueAgent: false,
+          canContinueAgent: true,
           resolvedModel: `pi:${formatModel(plan.model)}`,
         },
       }
     }
 
-    const out = await runPi($, job, next.signal)
+    const out = await runPi($, job, next.signal).catch(async err => {
+      // Not left as running: a message to it would wait on a run that is gone.
+      await abandonThread($, threads, job.agentId)
+      throw err
+    })
+    const settled = await settleThread($, threads, job, out)
+    if (settled.thread !== undefined && settled.next !== undefined) launchFollowUp($, threads, settled.thread, settled.next)
     if (out.error !== undefined) return { deny: out.error }
     const note = reportNote(job, out)
     return {
@@ -886,6 +1207,7 @@ export const register: Register = (on, options) => {
         tally: out.tally,
         durationMs: out.durationMs,
         ...(note !== undefined ? { note } : {}),
+        canContinue: settled.thread !== undefined,
       }),
     }
   }).catch(($, e, next) =>
@@ -895,6 +1217,97 @@ export const register: Register = (on, options) => {
         ? { deny: `The pi bridge failed: ${next.error?.message ?? 'unknown error'}` }
         : next(e),
   )
+
+  // ------------------------------------------- follow-ups through SendMessage
+
+  // A message to a pi agent (by its id, or the name its Agent call gave it)
+  // continues that agent's pi session in the background; the answer comes
+  // back as a task notification. Everything else is the engine's to deliver.
+  on('session.send', async ($, e, next) => {
+    const now = await $.clock.now()
+    // The state is written compare-and-set, so this may run again: it only fills the box.
+    const box: { thread?: PiThread; verdict?: 'queued' | 'start' | 'gone'; text?: string } = {}
+    await update($, threadsAtom, all => {
+      box.thread = undefined
+      box.verdict = undefined
+      const thread = findThread(all, e.to)
+      if (thread === undefined) return all
+      box.thread = thread
+      if (isRunning(threads, thread)) {
+        box.verdict = 'queued'
+        return { ...all, [thread.agentId]: { ...thread, queue: [...thread.queue, e.text] } }
+      }
+      if (thread.sessionId === undefined) {
+        box.verdict = 'gone'
+        return all
+      }
+      box.verdict = 'start'
+      // Messages a run lost to a reload left waiting go along with this one.
+      box.thread = { ...thread, status: 'running', runner: threads.instance, queue: [], runs: thread.runs + 1, updatedAt: now }
+      box.text = joinQueued([...thread.queue, e.text])
+      return { ...all, [thread.agentId]: box.thread }
+    })
+    if (box.thread === undefined) {
+      if (!isPiAgentId(e.to)) return next(e)
+      return {
+        isDelivered: false as const,
+        reason: `No pi agent ${e.to} can be continued in this session: its pi session is no longer kept (the newest ${THREADS_KEPT} are, until the session ends). Start a new one with the Agent tool.`,
+      }
+    }
+    if (box.verdict === 'gone') {
+      return {
+        isDelivered: false as const,
+        reason: `The pi agent ${box.thread.agentId} was stopped before it wrote a pi session, so there is nothing to continue. Start a new one with the Agent tool.`,
+      }
+    }
+    if (box.verdict === 'start') launchFollowUp($, threads, box.thread, box.text ?? e.text)
+    return { isDelivered: true as const }
+  }).catch(($, e, next) =>
+    next.called
+      ? next(e)
+      : isPiAgentId(e.to)
+        ? { isDelivered: false as const, reason: `The pi bridge failed: ${next.error?.message ?? 'unknown error'}` }
+        : next(e),
+  )
+
+  // What a run the person interrupted had done reaches the model with their
+  // next prompt, as context they don't see: the interrupted call's own result
+  // carries none of it.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command !== undefined || e.isMeta === true) return next(e)
+    let untold: string[] = []
+    try {
+      const pending = Object.values(await read($, threadsAtom)).filter(t => t.untold !== undefined)
+      if (pending.length > 0) {
+        const ids = new Set(pending.map(t => t.agentId))
+        await update($, threadsAtom, all =>
+          Object.fromEntries(
+            Object.entries(all).map(([id, t]) => {
+              if (!ids.has(id)) return [id, t]
+              const { untold: _, ...told } = t
+              return [id, told]
+            }),
+          ),
+        )
+        untold = pending.map(t => t.untold ?? '').filter(t => t !== '')
+      }
+    } catch {
+      // A note that could not be read is not worth holding the prompt for.
+    }
+    return untold.length === 0 ? next(e) : next({ ...e, context: [...(e.context ?? []), ...untold] })
+  })
+
+  // A finished agent's pi session is of no use once the session is over. One
+  // the person interrupted, or that failed, stays for them to pick up by hand.
+  on('session.end', async ($, e, next) => {
+    try {
+      const idle = Object.values(await read($, threadsAtom)).filter(t => t.status === 'idle')
+      await removeDirs($, idle.map(t => t.sessionDir), 2_000)
+    } catch {
+      // The folders sit in the temp directory; the exit is not held up for them.
+    }
+    return next(e)
+  })
 
   // The engine computes the Agent tool's description (with or without the
   // run_in_background paragraph) before the model sees it: note which.
@@ -961,6 +1374,7 @@ export const register: Register = (on, options) => {
       return { text: describe(s, agents, await $.session.cwd(), await homeDir($)) }
     }
     if (sub === 'help') return { text: HELP }
+    if (sub === 'doctor' || sub === 'check') return { text: await runDoctor($, piPath, s, background) }
 
     if (sub === 'model') {
       const ref = rest[0]
@@ -1228,6 +1642,7 @@ const PROFILE_USAGE = '/pi profile add <name> <provider/model[:thinking]> [--rea
 const HELP = [
   '/pi                         open the model picker',
   '/pi status                  show which pi models the pi subagents and pi agent files use',
+  '/pi doctor                  check pi, its version, and the sign-in and id of every model set here',
   '/pi model <ref>|reset       set the default model (ref: provider/model[:thinking])',
   '/pi <provider/model>        shorthand for /pi model',
   '/pi tier <alias> <ref>|reset  map the Agent tool’s model alias (haiku, sonnet, opus, fable) to a pi model',

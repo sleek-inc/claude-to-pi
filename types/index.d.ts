@@ -59,6 +59,71 @@ export type PiRun = {
   notice?: string
 }
 
+/** What one pi subagent run is asked to do and on what. */
+export type RunPlan = {
+  agentType: string
+  model?: PiModel
+  /** Whether the run can change nothing; adds the read-only brief. */
+  readOnly: boolean
+  /** pi's tool allowlist (`--tools`); undefined: pi's defaults; empty: no tools. */
+  tools?: string[]
+  /** pi's tool denylist (`--exclude-tools`). */
+  excludeTools?: string[]
+  /** Whether pi's MCP servers connect (`--no-mcp` when false). */
+  mcp?: boolean
+  /** The agent's own instructions, appended after the subagent brief. */
+  prompt?: string
+  /** Leave out AGENTS.md / CLAUDE.md (`--no-context-files`). */
+  noContextFiles?: boolean
+  /** Stop the run after this many model turns, keeping what it has. */
+  maxTurns?: number
+  /** Lines the bridge appends to the report (fields pi did not apply). */
+  notes?: string[]
+}
+
+/**
+ * A pi agent the session can still talk to. Its pi session is kept after the
+ * run ends, so a SendMessage to its id continues the same conversation.
+ */
+export type PiThread = {
+  agentId: string
+  agentType: string
+  /** The Agent call's `name`, which SendMessage may address it by. */
+  name?: string
+  description: string
+  /** How its runs are planned; a follow-up runs under the same plan. */
+  plan: RunPlan
+  /** The fallback models its runs may move to, as set when it started. */
+  fallbacks?: PiModel[]
+  /** The folder its pi sessions live in. */
+  sessionDir: string
+  /** The pi session that holds the conversation so far; unset until a run wrote one. */
+  sessionId?: string
+  /** Where a background run or a follow-up writes its progress. */
+  outputFile: string
+  /**
+   * `running`: a pi process is at work; `idle`: the last run answered;
+   * `interrupted`: the person stopped it (Esc); `failed`: it ended in an error.
+   */
+  status: 'running' | 'idle' | 'interrupted' | 'failed'
+  /** Which load of the plugin runs it; a reload leaves a running agent without its pi process. */
+  runner?: string
+  /** What the model has yet to be told about it: the report of a run the person interrupted. */
+  untold?: string
+  /** Messages sent while a run was going, delivered together once it ends. */
+  queue: string[]
+  /** Runs so far: the Agent call, then one per follow-up. */
+  runs: number
+  updatedAt: number
+}
+
+/** What the bridge learned about the pi executable when the session started. */
+export type PiHost = {
+  agentExposesBackground?: boolean
+  /** The version `pi --version` printed; unset when pi did not run. */
+  piVersion?: string
+}
+
 /** A pi agent from a Claude Code agent file (`model: pi:…`), as `/pi` lists it. */
 export type PiAgentSummary = {
   name: string
@@ -94,9 +159,10 @@ declare module 'claude-code' {
       settings: Shaped<PiSettings>
       runs: Shaped<Record<string, PiRun>>
       picker: Shaped<PiPicker>
-      host: Shaped<{ agentExposesBackground?: boolean }>
+      host: Shaped<PiHost>
       agents: Shaped<{ list: PiAgentSummary[] }>
       offers: Shaped<Record<string, string>>
+      threads: Shaped<Record<string, PiThread>>
     }
   }
 }
