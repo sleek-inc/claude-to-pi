@@ -1190,7 +1190,11 @@ export const register: Register = (on, options) => {
       }
     }
 
-    const out = await runPi($, job, next.signal)
+    const out = await runPi($, job, next.signal).catch(async err => {
+      // Not left as running: a message to it would wait on a run that is gone.
+      await abandonThread($, threads, job.agentId)
+      throw err
+    })
     const settled = await settleThread($, threads, job, out)
     if (settled.thread !== undefined && settled.next !== undefined) launchFollowUp($, threads, settled.thread, settled.next)
     if (out.error !== undefined) return { deny: out.error }
