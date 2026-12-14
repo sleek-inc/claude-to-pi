@@ -59,6 +59,7 @@ Failures the model should read are returned as `{ deny: message }`, not thrown.
 - Deny rules fail closed: when `$.settings.read()` throws, the run is refused (`cause.kind === 'refused'`), never started without the rules. MCP servers are best effort.
 - A project's `.mcp.json` comes with the repository, so its servers reach pi only when the person approved them in Claude Code. Don't loosen that for servers an agent file names: the agent file comes with the repository too.
 - The cost cap is checked at `turn_start`, never as cost comes in, so the turn that crosses the cap still ends as an answer.
+- The temp directory is shared on a machine with several users, so a run's files go in the user's own folder there, `claude-pi-<uid>`. `tempDir` has a shell make or check it before every new agent (`tempDirArgv`: owner-only, never a link or someone else's folder, else a fresh `mktemp` one) and refuses the run when none can be made. The plugin removes only what `isSessionDir` matches: change it together with the folder's name.
 - A run's session folder is no longer removed when it ends: `settleThread` keeps or prunes it, and `session.end` removes the finished ones.
 - A plugin can't see the Agent tool's schema, so whether `run_in_background` exists is inferred from its description text (`tool.describe` hook, `hostExposesBackground`).
 - `PiSettings.profiles` is legacy: kept only so `migrateProfiles` can move old profiles to `~/.claude/agents/` at session start.

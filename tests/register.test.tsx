@@ -61,6 +61,15 @@ function fakePi(on: On, lines: readonly string[] = FIXTURE_LINES) {
   return argvs
 }
 
+/** The folder the fake folder check answers: this user's own, under the temp directory. */
+const OWN_TMP = '/tmp/claude-pi-501'
+
+/** What `process.run` answers where the folder check passes and pi is 1.8.0. */
+const ranOk = (argv: readonly string[]) =>
+  ({
+    value: { exitCode: 0, stdout: argv[0] === 'sh' ? `${OWN_TMP}\n` : argv.includes('--version') ? '1.8.0\n' : '', stderr: '' },
+  }) as never
+
 const argOf = (argv: readonly string[], flag: string) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined)
 
 test('a pi:* Agent call runs pi and answers with a completed Agent record', async ($, on) => {
@@ -163,6 +172,7 @@ test('a background pi run launches at once, then reports back like a task', asyn
   engine(on)
   mock.store(on)
   mock.env(on, { TMPDIR: '/tmp/' })
+  on('process.run', (_, e) => ranOk(e.argv))
   const files: Record<string, string> = {}
   on('fs.write', (_, e) => {
     files[e.path] = e.text
@@ -193,7 +203,7 @@ test('a background pi run launches at once, then reports back like a task', asyn
   } as never)
   const launched = ran.result as { status: string; outputFile: string; agentId: string }
   expect(launched.status).toBe('async_launched')
-  expect(launched.outputFile).toMatch(/^\/tmp\/claude-pi\/pi-.+\.md$/)
+  expect(launched.outputFile).toMatch(/^\/tmp\/claude-pi-501\/pi-.+\.md$/)
 
   release()
   const text = await notice
@@ -609,6 +619,7 @@ test(
     mock.store(on)
     hostAgentHooks(on)
     mock.env(on, { TMPDIR: '/tmp/' })
+    on('process.run', (_, e) => ranOk(e.argv))
     const files: Record<string, string> = {}
     on('fs.write', (_, e) => {
       files[e.path] = e.text
@@ -639,7 +650,7 @@ test(
     for (const r of launched) {
       const rec = r.result as { status: string; outputFile: string }
       expect(rec.status).toBe('async_launched')
-      expect(rec.outputFile).toMatch(/^\/tmp\/claude-pi\/pi-.+\.md$/)
+      expect(rec.outputFile).toMatch(/^\/tmp\/claude-pi-501\/pi-.+\.md$/)
     }
     await clock.advance(30_000)
     expect(notices.length).toBe(4)
@@ -731,7 +742,7 @@ test(
     const removed: string[][] = []
     on('process.run', (_, e) => {
       removed.push([...e.argv])
-      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+      return { value: { exitCode: 0, stdout: e.argv[0] === 'sh' ? `${OWN_TMP}\n` : '', stderr: '' } } as never
     })
     const pi = scriptedPi(on, [{ kind: 'stall' }, { kind: 'answer', text: 'resumed DONE' }])
 
@@ -756,7 +767,7 @@ test(
 
     const [first, second] = pi.spawned
     const dir = argAfter(first, '--session-dir')
-    expect(dir).toMatch(/^\/tmp\/claude-pi\/sessions\/pi-[\w-]+$/)
+    expect(dir).toMatch(/^\/tmp\/claude-pi-501\/sessions\/pi-[\w-]+$/)
     expect(first).not.toContain('--no-session')
     expect(argAfter(first, '--session-id')).toBeDefined()
     expect(first?.at(-1)).toBe('review the repo')
@@ -848,7 +859,7 @@ test(
     const removed: string[][] = []
     on('process.run', (_, e) => {
       removed.push([...e.argv])
-      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+      return { value: { exitCode: 0, stdout: e.argv[0] === 'sh' ? `${OWN_TMP}\n` : '', stderr: '' } } as never
     })
     const pi = scriptedPi(on, [{ kind: 'stall' }])
 
@@ -1117,7 +1128,7 @@ function backgroundHooks(on: On) {
   const removed: string[][] = []
   on('process.run', (_, e) => {
     if (e.argv[0] === 'rm') removed.push([...e.argv])
-    return { value: { exitCode: 0, stdout: e.argv.includes('--version') ? '1.8.0\n' : '', stderr: '' } } as never
+    return ranOk(e.argv)
   })
   const notices: string[] = []
   /** What the person typed, with the context a hook attached for the model. */
@@ -1169,7 +1180,7 @@ test('a finished pi agent is continued by a SendMessage to its id, in the same p
   expect(bg.notices[0]).toContain(`pi subagent ${record.agentId} (pi:explore: "List src") answered your message on openai/gpt-4.1-mini`)
   expect(bg.notices[0]).toContain('Reply:\nFound 2 files. DONE')
   expect(bg.notices[0]).toContain(`SendMessage with to: "${record.agentId}"`)
-  expect(bg.files[`/tmp/claude-pi/${record.agentId}.md`]).toContain('## Reply')
+  expect(bg.files[`${OWN_TMP}/${record.agentId}.md`]).toContain('## Reply')
 
   // And again: the agent stays reachable after a follow-up.
   await $.session.send({ to: record.agentId, text: 'And the smaller?', origin: { kind: 'model' } })
@@ -1255,7 +1266,7 @@ test('the session’s end removes the pi sessions of agents that finished', asyn
   expect(bg.removed).toEqual([])
 
   await $.session.end({ reason: 'other', sessionId: 's', resume: {} } as never)
-  expect(bg.removed).toEqual([['rm', '-rf', '--', `/tmp/claude-pi/sessions/${agentId}`]])
+  expect(bg.removed).toEqual([['rm', '-rf', '--', `${OWN_TMP}/sessions/${agentId}`]])
 })
 
 /** The plugin's state, kept in memory where a test can put a value. */
@@ -2033,4 +2044,86 @@ test('stored profiles move to ~/.claude/agents once, and pi:<name> still reaches
   expect(ran.deny).toBeUndefined()
   expect((ran.result as { agentType: string }).agentType).toBe('qwen')
   expect(argOf(argvs[0] ?? [], '--tools')).toBe('read,grep,find,ls')
+})
+
+// ------------------------------------------------------------------ temp folder
+
+/** A machine whose folder check answers `answer`; `asked` collects each check's argv. */
+function folderCheck(on: On, answer: (argv: readonly string[]) => { exitCode: number; stdout: string; stderr: string }) {
+  const asked: string[][] = []
+  on('process.run', (_, e) => {
+    if (e.argv[0] !== 'sh') return { value: { exitCode: 0, stdout: '1.8.0\n', stderr: '' } } as never
+    asked.push([...e.argv])
+    return { value: answer(e.argv) } as never
+  })
+  return asked
+}
+
+test('a run keeps its files in the user’s own folder under TMPDIR, not one every user shares', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  mock.env(on, { TMPDIR: '/var/tmp/mine/' })
+  const asked = folderCheck(on, () => ({ exitCode: 0, stdout: '/var/tmp/mine/claude-pi-1002\n', stderr: '' }))
+  const argvs = fakePi(on)
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:explore' })
+  expect(ran.deny).toBeUndefined()
+  const { agentId } = ran.result as { agentId: string }
+
+  // The folder is made, or checked, once for the agent, under the temp directory of the environment.
+  expect(asked.length).toBe(1)
+  expect(asked[0]?.at(-1)).toBe('/var/tmp/mine')
+  expect(argOf(argvs[0] ?? [], '--session-dir')).toBe(`/var/tmp/mine/claude-pi-1002/sessions/${agentId}`)
+})
+
+test('where the folder of that name is someone else’s, the run uses the fresh private one it is given', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  mock.env(on, { TMPDIR: '/tmp/' })
+  // What the check prints when /tmp/claude-pi-<uid> is not this user's: a folder mktemp made.
+  folderCheck(on, () => ({ exitCode: 0, stdout: '/tmp/claude-pi-Zk3Tq9Lw\n', stderr: '' }))
+  const argvs = fakePi(on)
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:explore' })
+  expect(ran.deny).toBeUndefined()
+  const { agentId } = ran.result as { agentId: string }
+  expect(argOf(argvs[0] ?? [], '--session-dir')).toBe(`/tmp/claude-pi-Zk3Tq9Lw/sessions/${agentId}`)
+})
+
+test('a run is refused, with the reason, when no folder can be made for its files', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  mock.env(on, { TMPDIR: '/tmp/' })
+  folderCheck(on, () => ({
+    exitCode: 1,
+    stdout: '',
+    stderr: 'mktemp: failed to create directory via template ‘/tmp/claude-pi-XXXXXXXX’: Permission denied\n',
+  }))
+  const argvs = fakePi(on)
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:agent' })
+  expect(ran.deny).toContain('under /tmp')
+  expect(ran.deny).toContain('Permission denied')
+  expect(ran.deny).toContain('TMPDIR')
+  expect(argvs).toEqual([])
+})
+
+test('with no shell to make the folder, it is named after the user', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  mock.env(on, { TMPDIR: '/tmp/', USER: 'tista' })
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'sh') throw new Error('spawn sh ENOENT')
+    return { value: { exitCode: 0, stdout: '1.8.0\n', stderr: '' } } as never
+  })
+  const argvs = fakePi(on)
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Agent', description: 'x', prompt: 'x', subagent_type: 'pi:explore' })
+  expect(ran.deny).toBeUndefined()
+  const { agentId } = ran.result as { agentId: string }
+  expect(argOf(argvs[0] ?? [], '--session-dir')).toBe(`/tmp/claude-pi-tista/sessions/${agentId}`)
 })

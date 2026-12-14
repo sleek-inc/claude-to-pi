@@ -63,6 +63,7 @@ import {
   isOverCostCap,
   isPiAgentId,
   isRetryable,
+  isSessionDir,
   THREADS_KEPT,
   joinQueued,
   isValidProfileName,
@@ -88,6 +89,9 @@ import {
   type RunTally,
   takeLines,
   taskNotification,
+  tempBase,
+  tempDirArgv,
+  tempDirOf,
   viewOf,
   watchdogCheck,
   withEffort,
@@ -1128,7 +1132,7 @@ async function runPi(
 
 /** Removes runs' own session folders; best effort (the OS cleans temp anyway). */
 async function removeDirs($: $, dirs: readonly string[], timeoutMs = 10_000): Promise<void> {
-  const own = dirs.filter(dir => /\/claude-pi\/sessions\/pi-[\w-]+$/.test(dir))
+  const own = dirs.filter(isSessionDir)
   if (own.length === 0) return
   try {
     await $.process.run(['rm', '-rf', '--', ...own], { timeoutMs })
@@ -1137,12 +1141,29 @@ async function removeDirs($: $, dirs: readonly string[], timeoutMs = 10_000): Pr
   }
 }
 
-async function tempDir($: $): Promise<string> {
+/**
+ * This user's own folder for pi's files, under the temp directory. The temp
+ * directory is shared where a machine has several users, so the folder is made
+ * (or checked) by `tempDirArgv` before every new agent: one process, and a
+ * folder the system cleaned away mid-session comes back private.
+ */
+async function tempDir($: $): Promise<{ dir: string } | { deny: string }> {
+  let base = tempBase(undefined)
+  let user: string | undefined
   try {
-    return ((await $.env.get('TMPDIR')) ?? '/tmp').replace(/\/$/, '') || '/tmp'
+    base = tempBase(await $.env.get('TMPDIR'))
+    user = (await $.env.get('USER')) ?? (await $.env.get('LOGNAME')) ?? (await $.env.get('USERNAME'))
   } catch {
-    return '/tmp'
+    // An environment that can't be read: the defaults stand.
   }
+  let run: Parameters<typeof tempDirOf>[1]
+  try {
+    const out = await $.process.run(tempDirArgv(base), { timeoutMs: 10_000 })
+    run = { exitCode: out.exitCode, stdout: out.stdout, stderr: out.stderr }
+  } catch {
+    // No shell to ask: the folder is named after the user instead.
+  }
+  return tempDirOf(base, run, user)
 }
 
 /** Whether this session's Agent tool can ask for run_in_background at all. */
@@ -1522,6 +1543,8 @@ export const register: Register = (on, options) => {
     )
 
     const agentId = `pi-${crypto.randomUUID().slice(0, 12)}`
+    const tmp = await tempDir($)
+    if ('deny' in tmp) return { deny: tmp.deny }
     // With `isolation: "worktree"` (on the call or in the agent file) pi works in a copy of its own.
     const copy = e.isolation === 'worktree' || target.isWorktree === true ? await makeWorktree($, agentId) : undefined
     if (copy !== undefined && 'deny' in copy) {
@@ -1529,7 +1552,6 @@ export const register: Register = (on, options) => {
         deny: `${plan.agentType} could not get a git worktree to run in: ${copy.deny}. Call again without isolation to run it in the session's own folder.`,
       }
     }
-    const tmp = await tempDir($)
     const job: PiJob = {
       piPath,
       isolate,
@@ -1541,7 +1563,7 @@ export const register: Register = (on, options) => {
       description: e.description,
       runKey: e.tool_use_id,
       agentId,
-      sessionDir: `${tmp}/claude-pi/sessions/${agentId}`,
+      sessionDir: `${tmp.dir}/sessions/${agentId}`,
       isBackground: mode.background,
       ...(copy !== undefined ? { cwd: copy.cwd, worktree: copy.worktree } : {}),
       ...(costCapUsd !== undefined ? { costCapUsd } : {}),
@@ -1551,7 +1573,7 @@ export const register: Register = (on, options) => {
     }
 
     // Where a background run, and any follow-up to this agent, writes its progress.
-    const outputFile = `${tmp}/claude-pi/${job.agentId}.md`
+    const outputFile = `${tmp.dir}/${job.agentId}.md`
     await openThread($, threads, job, outputFile, settings.fallbacks ?? [], (e as { name?: string }).name)
     if (mode.background) {
       await $.fs.write(

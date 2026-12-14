@@ -1207,6 +1207,67 @@ export function taskNotification(opts: {
   return `<task-notification>\n${head} Output file: ${opts.outputFile}\n\n${opts.kind === 'run' ? 'Final report' : 'Reply'}:\n${opts.report}${tail}\n</task-notification>`
 }
 
+// ------------------------------------------------------------------ temp folder
+
+/**
+ * The shell script that makes this user's own folder for pi's files and prints
+ * it. `$1` is the temp directory. The folder is `claude-pi-<uid>`, open to its
+ * owner alone. The temp directory is shared on a machine with several users,
+ * so a folder of that name which is someone else's, or a link, is left alone:
+ * the script makes a fresh private folder instead.
+ */
+const TEMP_DIR_SCRIPT = [
+  'u=$(id -u) || exit 1',
+  'd="$1/claude-pi-$u"',
+  'mkdir -p -m 700 "$d" 2>/dev/null',
+  'if [ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ]; then',
+  '  chmod 700 "$d" || exit 1',
+  'else',
+  '  d=$(mktemp -d "$1/claude-pi-XXXXXXXX") || exit 1',
+  'fi',
+  'printf \'%s\\n\' "$d"',
+].join('\n')
+
+/** The temp directory to work under: `TMPDIR` without its trailing slash, else `/tmp`. */
+export function tempBase(tmpdir: string | undefined): string {
+  return (tmpdir ?? '').replace(/\/+$/, '') || '/tmp'
+}
+
+/** The command that makes this user's folder under `base` and prints its path. */
+export function tempDirArgv(base: string): string[] {
+  return ['sh', '-c', TEMP_DIR_SCRIPT, 'sh', base]
+}
+
+/**
+ * Where a run's files go, from what `tempDirArgv` answered. `run` is undefined
+ * when the command could not be started at all (no `sh`): nothing was checked
+ * then, and the folder is named after the user from the environment. A command
+ * that ran and failed could not make a folder, which is a refusal with the
+ * reason, not a run that fails later on its first write.
+ */
+export function tempDirOf(
+  base: string,
+  run: { exitCode?: number | null; stdout?: string; stderr?: string } | undefined,
+  user?: string,
+): { dir: string } | { deny: string } {
+  const prefix = `${base}/claude-pi-`
+  const printed = (run?.stdout ?? '').trim().split('\n').pop()?.trim() ?? ''
+  if (run?.exitCode === 0 && printed.startsWith(prefix) && /^[\w.-]+$/.test(printed.slice(prefix.length))) return { dir: printed }
+  if (run !== undefined && run.exitCode !== 0) {
+    const why = (run.stderr ?? '').trim().split('\n').pop()?.trim() || `exit code ${String(run.exitCode)}`
+    return {
+      deny: `pi could not get a folder of its own for its files under ${base}: ${why}. Start Claude Code with TMPDIR set to a folder you can write to.`,
+    }
+  }
+  const name = (user ?? '').replace(/[^\w.-]/g, '_')
+  return { dir: name === '' ? `${base}/claude-pi` : `${prefix}${name}` }
+}
+
+/** Whether a folder is a run's own pi session folder, which is all the plugin ever removes. */
+export function isSessionDir(dir: string): boolean {
+  return /\/claude-pi(-[\w.-]+)?\/sessions\/pi-[\w-]+$/.test(dir)
+}
+
 /**
  * Whether the bridge draws an Agent row itself: while its pi run is going.
  * Decided from the run, not the row's `isRunning`, which the terminal reports

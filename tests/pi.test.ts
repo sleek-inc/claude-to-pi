@@ -26,6 +26,10 @@ import {
   quietMsOf,
   silenceLimit,
   taskNotification,
+  isSessionDir,
+  tempBase,
+  tempDirArgv,
+  tempDirOf,
   worktreeNote,
   isTransientError,
   lastStep,
@@ -754,4 +758,62 @@ test('calls a deny rule blocked inside pi are counted by rule, and the report sa
   })
   expect(refused.split('\n')[0]).toBe('The pi subagent pi:agent on m was not started. The deny rules could not be read.')
   expect(isRetryable({ kind: 'refused', message: 'x' })).toBe(false)
+})
+
+test('the temp folder is the user’s own: made per user id, and checked before it is used', async () => {
+  expect(tempBase(undefined)).toBe('/tmp')
+  expect(tempBase('')).toBe('/tmp')
+  expect(tempBase('/')).toBe('/tmp')
+  expect(tempBase('/var/folders/ab/T/')).toBe('/var/folders/ab/T')
+
+  const argv = tempDirArgv('/var/tmp')
+  expect(argv.slice(0, 2)).toEqual(['sh', '-c'])
+  // The temp directory is an argument of the script, never part of its text.
+  expect(argv.at(-1)).toBe('/var/tmp')
+  expect(argv[2]).not.toContain('/var/tmp')
+  const script = argv[2] ?? ''
+  expect(script).toContain('d="$1/claude-pi-$u"')
+  expect(script).toContain('mkdir -p -m 700 "$d"')
+  // A link, or a folder that is someone else's, is not used: a fresh private folder is.
+  expect(script).toContain('[ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ]')
+  expect(script).toContain('mktemp -d "$1/claude-pi-XXXXXXXX"')
+})
+
+test('the folder a run uses is the one the check printed; a failed check refuses the run', async () => {
+  const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: '' })
+  expect(tempDirOf('/tmp', ok('/tmp/claude-pi-1002\n'))).toEqual({ dir: '/tmp/claude-pi-1002' })
+  expect(tempDirOf('/tmp', ok('/tmp/claude-pi-Zk3Tq9Lw\n'))).toEqual({ dir: '/tmp/claude-pi-Zk3Tq9Lw' })
+  expect(tempDirOf('/var/folders/ab/T', ok('noise\n/var/folders/ab/T/claude-pi-501\n'))).toEqual({
+    dir: '/var/folders/ab/T/claude-pi-501',
+  })
+
+  // It ran and could not make a folder: said now, with the reason, not at the first write.
+  const refused = tempDirOf('/tmp', { exitCode: 1, stdout: '', stderr: 'mktemp: failed to create directory: Permission denied\n' })
+  expect(refused).toEqual({
+    deny: 'pi could not get a folder of its own for its files under /tmp: mktemp: failed to create directory: Permission denied. Start Claude Code with TMPDIR set to a folder you can write to.',
+  })
+  expect(tempDirOf('/tmp', { exitCode: null, stdout: '', stderr: '' })).toEqual({
+    deny: 'pi could not get a folder of its own for its files under /tmp: exit code null. Start Claude Code with TMPDIR set to a folder you can write to.',
+  })
+
+  // No shell to ask (run is undefined), or an answer that is no folder under the temp directory:
+  // the folder is named after the user, with nothing in the name that could leave the temp directory.
+  expect(tempDirOf('/tmp', undefined, 'tista')).toEqual({ dir: '/tmp/claude-pi-tista' })
+  expect(tempDirOf('/tmp', undefined, 'CORP\\jane doe')).toEqual({ dir: '/tmp/claude-pi-CORP_jane_doe' })
+  expect(tempDirOf('/tmp', undefined, '../../etc')).toEqual({ dir: '/tmp/claude-pi-.._.._etc' })
+  expect(tempDirOf('/tmp', undefined)).toEqual({ dir: '/tmp/claude-pi' })
+  expect(tempDirOf('/tmp', ok('/etc/claude-pi-1002\n'), 'tista')).toEqual({ dir: '/tmp/claude-pi-tista' })
+  expect(tempDirOf('/tmp', ok('/tmp/claude-pi-1002/../../etc\n'), 'tista')).toEqual({ dir: '/tmp/claude-pi-tista' })
+  expect(tempDirOf('/tmp', ok('1.8.0\n'))).toEqual({ dir: '/tmp/claude-pi' })
+})
+
+test('only a run’s own session folder is ever removed', async () => {
+  expect(isSessionDir('/tmp/claude-pi-1002/sessions/pi-0123456789ab')).toBe(true)
+  expect(isSessionDir('/tmp/claude-pi-Zk3Tq9Lw/sessions/pi-0123456789ab')).toBe(true)
+  // Folders of agents started before the folder was per user.
+  expect(isSessionDir('/tmp/claude-pi/sessions/pi-0123456789ab')).toBe(true)
+  expect(isSessionDir('/tmp/claude-pi-1002/sessions')).toBe(false)
+  expect(isSessionDir('/tmp/claude-pi-1002')).toBe(false)
+  expect(isSessionDir('/tmp/claude-pi-1002/sessions/pi-0123456789ab/..')).toBe(false)
+  expect(isSessionDir('/home/u/project')).toBe(false)
 })
