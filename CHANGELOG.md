@@ -2,6 +2,13 @@
 
 Notable changes to the pi plugin for Claude Code. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-12-14
+
+### Fixed
+
+- **pi runs on a machine with several users.** Every user's runs wrote to one folder, `/tmp/claude-pi`. Whoever ran pi first owned it, and everyone else's `pi:agent` and `pi:explore` calls failed with `$.fs.write(/tmp/claude-pi/…) failed: EACCES`. Each user now gets a folder of their own, `claude-pi-<user id>` under `TMPDIR` (or `/tmp`), open to them alone.
+- A folder of that name that belongs to someone else, or is a link, is never used: the run gets a fresh private folder instead. When no folder can be made at all, the Agent call is refused with the reason, instead of failing on its first write.
+
 ## [0.7.1] - 2026-12-11
 
 The project has a new home: the repository moved from `tistaharahap/claude-to-pi` to `sleek-inc/claude-to-pi`, and Sleek Inc now owns it. Nothing about how the plugin runs has changed.
@@ -103,7 +110,8 @@ pi agents behave more like Claude Code's own subagents: they can be sent follow-
 - `/pi` to pick the default model, map the Agent tool's model tiers, and add profiles.
 - Watchdogs for hung tools and runaway runs, and the `using-pi-subagents` skill.
 
-[0.7.1]: https://github.com/sleek-inc/claude-to-pi/compare/3413ec3...HEAD
+[0.7.2]: https://github.com/sleek-inc/claude-to-pi/compare/6d2373a...HEAD
+[0.7.1]: https://github.com/sleek-inc/claude-to-pi/compare/3413ec3...6d2373a
 [0.7.0]: https://github.com/sleek-inc/claude-to-pi/compare/86b6a38...3413ec3
 [0.6.0]: https://github.com/sleek-inc/claude-to-pi/compare/196e023...86b6a38
 [0.5.0]: https://github.com/sleek-inc/claude-to-pi/compare/32e990d...196e023

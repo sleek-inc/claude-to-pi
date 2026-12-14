@@ -76,7 +76,7 @@ Check your Agent tool's parameters. Some sessions (background jobs, setups with 
 - If the user set `background: "never"`, or you need the run outside the Agent tool, and the work is long (whole-repo reviews, several runs in parallel), run pi yourself through Bash with `run_in_background: true` on the Bash call. Use exactly the argv the plugin builds. For `pi:explore` (read-only) that is:
 
 ```bash
-out="${TMPDIR:-/tmp}/claude-pi/manual-$(date +%s)-$RANDOM"; mkdir -p "$(dirname "$out")"
+out="${TMPDIR:-/tmp}/claude-pi-$(id -u)/manual-$(date +%s)-$RANDOM"; mkdir -p -m 700 "$(dirname "$out")"
 pi --print --mode json --no-session \
   --model <provider/model> --thinking <level> \
   --tools read,grep,find,ls \
